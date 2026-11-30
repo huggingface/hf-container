@@ -21,7 +21,7 @@ def record(**extra):
     with open(os.environ["FAKE_DOCKER_LOG"], "a") as f:
         f.write(json.dumps({{"args": args, **extra}}) + "\\n")
 if args[:1] == ["info"]:
-    print({json.dumps(INFO)!r})
+    print(os.environ.get("FAKE_DOCKER_INFO") or {json.dumps(INFO)!r})
 elif args[:2] == ["buildx", "inspect"]:
     print("Name: default\\nDriver: docker\\n")
 elif args[:2] == ["image", "inspect"]:
@@ -111,15 +111,21 @@ def test_copy(hfi):
     done, (helper,) = hfi("copy", "vllm/vllm-openai:v0.11.0", "cr.hf.co/a/b")
     assert done.stdout == f"{DIGEST}\n"
     assert helper["token"] == "hf_test"
-    assert op(helper) == ["copy", "vllm/vllm-openai:v0.11.0", "cr.hf.co/a/b"]
+    assert op(helper) == ["copy", "--", "vllm/vllm-openai:v0.11.0", "cr.hf.co/a/b"]
     _, (helper,) = hfi("copy", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1", "--preserve-digests")
-    assert op(helper) == ["copy", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1", "--preserve-digests"]
+    assert op(helper) == ["copy", "--preserve-digests", "--", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1"]
 
 
-def test_copy_needs_a_destination_tag_not_a_digest(hfi):
-    for dst in ("b", "cr.hf.co/a/b@" + DIGEST):
-        done, calls = hfi("copy", "busybox", dst)
-        assert done.returncode != 0 and not calls, dst
+def test_copy_needs_no_containerd(hfi):
+    info = {**INFO, "DriverStatus": [["Backing Filesystem", "extfs"]]}
+    done, (helper,) = hfi("copy", "busybox", "cr.hf.co/a/b", FAKE_DOCKER_INFO=json.dumps(info))
+    assert done.returncode == 0, done.stderr
+    assert not any("containerd" in a for a in helper["args"])
+
+
+def test_copy_refuses_a_destination_digest(hfi):
+    done, calls = hfi("copy", "busybox", "cr.hf.co/a/b@" + DIGEST)
+    assert done.returncode != 0 and "not a digest" in done.stderr and not calls
 
 
 def test_run(hfi):

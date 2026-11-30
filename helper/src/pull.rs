@@ -128,7 +128,7 @@ async fn resolve(registry: &Registry, image: &ImageRef, platform: &Platform) -> 
 }
 
 /// The header's media type, else the document's own `mediaType` (or its shape).
-pub(crate) fn media_type(header: &str, bytes: &[u8]) -> String {
+fn media_type(header: &str, bytes: &[u8]) -> String {
     if !header.is_empty() && header != "application/octet-stream" {
         return header.to_string();
     }

@@ -13,6 +13,8 @@ use crate::oci::{MANIFEST_ACCEPT, sha256};
 use crate::reference::ImageRef;
 
 const USER_AGENT: &str = concat!("hf-image/", env!("CARGO_PKG_VERSION"));
+/// The largest manifest read, as containerd's.
+pub const MAX_MANIFEST: u64 = 4 << 20;
 
 #[derive(Debug, Clone)]
 pub struct BlobInfo {
@@ -158,13 +160,22 @@ impl Registry {
         unreachable!()
     }
 
+    /// A manifest, at most [`MAX_MANIFEST`] bytes. A redirect (registry.k8s.io's to its storage) is
+    /// followed once, to the same scheme and without credentials.
     pub async fn manifest(&self, reference: &str) -> anyhow::Result<Option<Manifest>> {
         let url = self.url(&format!("/manifests/{reference}"));
-        let resp = self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT)).await?;
+        let mut resp = self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT)).await?;
+        if resp.status().is_redirection() {
+            let to = redirect(&url, &resp)?;
+            if to.scheme() != reqwest::Url::parse(&url)?.scheme() {
+                bail!("manifest fetch: redirected from {} to {}", reqwest::Url::parse(&url)?.scheme(), to.scheme());
+            }
+            resp = self.api.get(to).header(header::ACCEPT, MANIFEST_ACCEPT).send().await?;
+        }
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let resp = check(resp, "manifest fetch").await?;
+        let mut resp = check(resp, "manifest fetch").await?;
         let media_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -174,7 +185,17 @@ impl Registry {
             .next()
             .unwrap_or_default()
             .to_string();
-        let bytes = resp.bytes().await?;
+        if resp.content_length().is_some_and(|n| n > MAX_MANIFEST) {
+            bail!("manifest {reference} is over {MAX_MANIFEST} bytes");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if (bytes.len() + chunk.len()) as u64 > MAX_MANIFEST {
+                bail!("manifest {reference} is over {MAX_MANIFEST} bytes");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let bytes = Bytes::from(bytes);
         let digest = sha256(&bytes);
         // Tags have no `:`: anything else is a digest, and only a matching sha256 one is accepted.
         if reference.contains(':') && reference != digest {
@@ -433,6 +454,44 @@ mod tests {
         let refs = refused.references.unwrap();
         let texts = [&refused.message, &refs.tags[0], &refs.indexes[0].digest, &refs.indexes[0].tags[0]];
         assert!(texts.iter().all(|t| t.contains("pulled OK") && !control(t)), "{texts:?}");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_redirect_is_followed_once_without_credentials() {
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        let to = |location: &'static str| {
+            get(move || async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, location)]) })
+        };
+        let storage = get(|headers: HeaderMap| async move {
+            let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some(MANIFEST_ACCEPT);
+            match accept && !headers.contains_key(header::AUTHORIZATION) {
+                true => ([(header::CONTENT_TYPE, "application/vnd.oci.image.index.v1+json")], "{}").into_response(),
+                false => StatusCode::BAD_REQUEST.into_response(),
+            }
+        });
+        let registry = serve(
+            Router::new()
+                .route("/v2/{ns}/{name}/manifests/v1", to("/storage/v1"))
+                .route("/v2/{ns}/{name}/manifests/v2", to("/v2/acme/app/manifests/v1"))
+                .route("/v2/{ns}/{name}/manifests/v3", to("https://registry.example/v1"))
+                .route("/storage/v1", storage),
+        )
+        .await;
+        let m = registry.manifest("v1").await.unwrap().unwrap();
+        assert_eq!((&m.bytes[..], m.digest), (&b"{}"[..], sha256(b"{}")));
+        let err = registry.manifest("v2").await.err().unwrap().to_string();
+        assert!(err.starts_with("manifest fetch: 307"), "one redirect only: {err}");
+        let err = registry.manifest("v3").await.err().unwrap().to_string();
+        assert_eq!(err, "manifest fetch: redirected from http to https");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_over_the_limit_is_refused() {
+        let big = || async { vec![b' '; MAX_MANIFEST as usize + 1] };
+        let registry = serve(Router::new().route("/v2/{ns}/{name}/manifests/{reference}", get(big))).await;
+        let err = registry.manifest("v1").await.err().unwrap().to_string();
+        assert_eq!(err, format!("manifest v1 is over {MAX_MANIFEST} bytes"));
     }
 
     #[test]

@@ -128,8 +128,9 @@ def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> 
     ref = ImageRef.parse(image)
     if ref.digest:
         raise click.ClickException(f"{image}: copy pushes to a tag, not a digest")
-    op = ["copy", source, str(ref), *(["--preserve-digests"] if preserve_digests else [])]
-    click.echo(Helper(Daemon.detect()).run(op, hf_token(token))["digest"])
+    op = ["copy", *(["--preserve-digests"] if preserve_digests else []), "--", source, str(ref)]
+    # Nothing to read from or write to Docker's store: no containerd socket, any image store.
+    click.echo(Helper(None).run(op, hf_token(token))["digest"])
 
 
 @cli.command()

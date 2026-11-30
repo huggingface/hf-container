@@ -48,8 +48,9 @@ registry to cr.hf.co, every platform of it. The helper streams each layer from t
 into Xet, not through Docker's image store, and converts layers to tar as `push` does
 (`--preserve-digests` keeps the source's digests). SOURCE is named as for `docker pull` (`busybox`,
 `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app@sha256:…`); IMAGE without a tag takes SOURCE's. The
-source must be public, or on a registry the Hugging Face token goes to (cr.hf.co and
-`HF_IMAGE_TOKEN_REGISTRIES`): no other credentials are sent.
+source must be public, or on cr.hf.co: private images on other registries are not supported, and
+`HF_IMAGE_TOKEN_REGISTRIES` is only for registries that authenticate with the Hugging Face token.
+`copy` doesn't use Docker's image store, so it works with the classic one too.
 
 ## How it runs
 
@@ -70,7 +71,7 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
 
 - Docker with the [containerd image store](https://docs.docker.com/engine/storage/containerd/)
   (the default for new Docker 29 installs), rootful or rootless, on Linux or in a macOS VM. The
-  classic graphdriver store and Windows are not supported.
+  classic graphdriver store (except for `copy`) and Windows are not supported.
 - For `build`: the `docker` builder driver, or a `docker-container` builder.
 - A Hugging Face token with access to the image's repository: `hf auth login`, `HF_TOKEN`, or
   `--token`.

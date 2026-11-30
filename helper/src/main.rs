@@ -87,8 +87,9 @@ mod tests {
         let cli = parse(&["push", "cr.hf.co/a/b:v1", "--from", "oci:/layout", "--preserve-digests"]);
         assert!(matches!(cli.op, Op::Push { ref from, preserve_digests: true, .. } if from == "oci:/layout"));
 
-        let cli = parse(&[&store[..], &["copy", "busybox", "cr.hf.co/a/b", "--preserve-digests"]].concat());
-        assert!(matches!(cli.op, Op::Copy { ref source, preserve_digests: true, .. } if source == "busybox"));
+        let cli = parse(&["copy", "--preserve-digests", "--", "--busybox", "cr.hf.co/a/b"]);
+        assert!(cli.store().is_none());
+        assert!(matches!(cli.op, Op::Copy { ref source, preserve_digests: true, .. } if source == "--busybox"));
 
         let cli = parse(&[&store[..], &["serve", "cr.hf.co/a/b"]].concat());
         assert!(matches!(cli.op, Op::Serve { .. }));

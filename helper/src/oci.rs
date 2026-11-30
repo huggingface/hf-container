@@ -220,7 +220,7 @@ impl Index {
     }
 }
 
-/// `rootfs.diff_ids` of an image config.
+/// `rootfs.diff_ids` of an image config, each [`is_digest`]: they become blob URLs and progress text.
 pub fn diff_ids(config: &[u8]) -> anyhow::Result<Vec<String>> {
     #[derive(Deserialize)]
     struct RootFs {
@@ -231,7 +231,11 @@ pub fn diff_ids(config: &[u8]) -> anyhow::Result<Vec<String>> {
     struct Config {
         rootfs: RootFs,
     }
-    Ok(serde_json::from_slice::<Config>(config)?.rootfs.diff_ids)
+    let ids = serde_json::from_slice::<Config>(config)?.rootfs.diff_ids;
+    if let Some(i) = ids.iter().position(|d| !is_digest(d)) {
+        anyhow::bail!("diff_id {i} of the image config is not a sha256 digest");
+    }
+    Ok(ids)
 }
 
 /// Chain IDs of a layer stack (the snapshot names containerd unpacks to).
@@ -301,6 +305,16 @@ mod tests {
             let err = descriptor(&bad).unwrap_err().to_string();
             assert!(err.contains("invalid digest"), "{err}");
         }
+    }
+
+    #[test]
+    fn diff_ids_take_only_sha256_digests() {
+        let config = |ids: &[&str]| serde_json::to_vec(&serde_json::json!({"rootfs": {"diff_ids": ids}})).unwrap();
+        let valid = sha256(b"tar");
+        assert_eq!(diff_ids(&config(&[&valid])).unwrap(), std::slice::from_ref(&valid));
+        let bad = format!("sha256:{}\u{e9}", "a".repeat(11));
+        let err = diff_ids(&config(&[&valid, &bad, "\u{1b}[2Kx"])).unwrap_err().to_string();
+        assert_eq!(err, "diff_id 1 of the image config is not a sha256 digest");
     }
 
     #[test]

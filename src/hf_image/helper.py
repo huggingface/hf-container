@@ -59,9 +59,9 @@ class Layout:
 
 
 class Helper:
-    """Runs helper containers against one daemon."""
+    """Runs helper containers against one daemon's image store, or none (`copy`)."""
 
-    def __init__(self, daemon: Daemon, network: str = "host"):
+    def __init__(self, daemon: Daemon | None, network: str = "host"):
         self.image = os.environ.get("HF_IMAGE_HELPER_IMAGE") or HELPER_IMAGE
         self.daemon = daemon
         self.network = network
@@ -70,9 +70,10 @@ class Helper:
     def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
         volume = os.environ.get("HF_IMAGE_CACHE_VOLUME") or CACHE_VOLUME
         cmd = ["docker", "run", "--rm", "-i", "--init", "--network", self.network]
-        if layout is None:
+        store = layout is None and self.daemon is not None
+        if store:
             cmd += ["-v", f"{self.daemon.containerd}:{CONTAINERD_SOCKET}"]
-        else:
+        elif layout is not None:
             src = layout.path.resolve()
             if "," in str(src):
                 raise click.ClickException(f"{src}: an OCI layout path cannot contain a comma")
@@ -83,7 +84,7 @@ class Helper:
             if name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE"):
                 cmd += ["-e", name]
         cmd.append(self.image)
-        if layout is None:
+        if store:
             d = self.daemon
             cmd += ["--containerd", CONTAINERD_SOCKET, "--namespace", d.namespace, "--snapshotter", d.snapshotter]
         return cmd + op
