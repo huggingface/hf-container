@@ -110,6 +110,29 @@ def push(token: str | None, image: str, source: str | None, preserve_digests: bo
 
 
 @cli.command()
+@click.argument("source")
+@click.argument("image")
+@click.option(
+    "--preserve-digests",
+    is_flag=True,
+    help="Push blobs and manifests as the source has them: same digests, compressed layers don't dedupe.",
+)
+@click.pass_obj
+def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> None:
+    """Copy an image from any registry to IMAGE, every platform, without pulling it into Docker.
+
+    SOURCE is named as for `docker pull` (e.g. `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app`): a public
+    image, or one the Hugging Face token reaches. IMAGE without a tag takes SOURCE's (`latest` when
+    SOURCE is by digest).
+    """
+    ref = ImageRef.parse(image)
+    if ref.digest:
+        raise click.ClickException(f"{image}: copy pushes to a tag, not a digest")
+    op = ["copy", source, str(ref), *(["--preserve-digests"] if preserve_digests else [])]
+    click.echo(Helper(Daemon.detect()).run(op, hf_token(token))["digest"])
+
+
+@cli.command()
 @click.argument("image")
 @click.option("--platform", help="<os>/<arch>[/<variant>] (default: the daemon's platform).")
 @click.option(

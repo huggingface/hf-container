@@ -42,6 +42,14 @@ pub enum Op {
         #[arg(long)]
         preserve_digests: bool,
     },
+    /// Copies an image from another registry (named as for `docker pull`) to `image`; prints the
+    /// digest. `image` without a tag takes the source's, `latest` when the source is by digest.
+    Copy {
+        source: String,
+        image: String,
+        #[arg(long)]
+        preserve_digests: bool,
+    },
     /// Serves the build endpoint on loopback; prints its `Endpoint`, then its `Summary` once stopped.
     Serve { image: String },
     /// Deletes an image by digest; the registry refuses while a tag or an index references it.
@@ -79,11 +87,16 @@ impl Op {
                     None => Origin::Store { store: Self::store(store)?, name: from },
                 };
                 let opts = PushOpts { image: ImageRef::parse(&image)?, token, from, preserve_digests };
-                let digest = tokio::select! {
-                    digest = push(&opts) => digest?,
-                    () = host.stopped() => bail!("stopped"),
-                };
-                Self::print_digest(&digest);
+                Self::push(opts, host).await?;
+            }
+            Op::Copy { source, image, preserve_digests } => {
+                let source = ImageRef::parse_source(&source)?;
+                let mut image = ImageRef::parse(&image)?;
+                if image.digest.is_some() {
+                    bail!("{image}: copy pushes to a tag, not a digest");
+                }
+                image.tag = image.tag.or_else(|| source.tag.clone()).or_else(|| Some("latest".into()));
+                Self::push(PushOpts { image, token, from: Origin::Registry(source), preserve_digests }, host).await?;
             }
             Op::Serve { image } => {
                 let registry = Registry::new(&ImageRef::parse(&image)?, token, true)?;
@@ -113,6 +126,16 @@ impl Op {
                 Self::print_digest(&manifest.digest);
             }
         }
+        Ok(())
+    }
+
+    /// Pushes until done, or until the host asks to stop; prints the digest.
+    async fn push(opts: PushOpts, host: HostLink) -> anyhow::Result<()> {
+        let digest = tokio::select! {
+            digest = push(&opts) => digest?,
+            () = host.stopped() => bail!("stopped"),
+        };
+        Self::print_digest(&digest);
         Ok(())
     }
 

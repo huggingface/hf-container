@@ -107,6 +107,21 @@ def test_push(hfi, tmp_path: Path):
     assert op(helper) == ["push", "cr.hf.co/a/b", "--from", "oci:/layout", "--preserve-digests"]
 
 
+def test_copy(hfi):
+    done, (helper,) = hfi("copy", "vllm/vllm-openai:v0.11.0", "cr.hf.co/a/b")
+    assert done.stdout == f"{DIGEST}\n"
+    assert helper["token"] == "hf_test"
+    assert op(helper) == ["copy", "vllm/vllm-openai:v0.11.0", "cr.hf.co/a/b"]
+    _, (helper,) = hfi("copy", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1", "--preserve-digests")
+    assert op(helper) == ["copy", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1", "--preserve-digests"]
+
+
+def test_copy_needs_a_destination_tag_not_a_digest(hfi):
+    for dst in ("b", "cr.hf.co/a/b@" + DIGEST):
+        done, calls = hfi("copy", "busybox", dst)
+        assert done.returncode != 0 and not calls, dst
+
+
 def test_run(hfi):
     args = ["--rm", "-it", "-e", "A=b", "cr.hf.co/a/b:v1", "sh", "-c", "echo --token x"]
     done, (helper, run) = hfi("run", *args)
