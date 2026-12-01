@@ -40,7 +40,7 @@ struct Stats {
 #[derive(Serialize, Deserialize)]
 pub struct Endpoint {
     pub addr: SocketAddr,
-    /// A Docker config's `auth` for `addr`: base64 of `hf-image:<random password>`.
+    /// A Docker config's `auth` for `addr`: base64 of `hf-container:<random password>`.
     pub auth: String,
 }
 
@@ -88,7 +88,7 @@ pub struct Gateway {
 impl Gateway {
     pub fn new(registry: Arc<Registry>, xet: Arc<Xet>) -> Arc<Self> {
         let password = uuid::Uuid::new_v4().simple().to_string();
-        let auth = base64::engine::general_purpose::STANDARD.encode(format!("hf-image:{password}"));
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("hf-container:{password}"));
         Arc::new(Self {
             registry,
             xet,
@@ -202,7 +202,7 @@ async fn authenticate(State(gw): St, request: Request, next: Next) -> Response {
         return next.run(request).await;
     }
     let mut r = oci_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "authentication required");
-    r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(r#"Basic realm="hf-image""#));
+    r.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static(r#"Basic realm="hf-container""#));
     r
 }
 
@@ -216,7 +216,7 @@ fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
 }
 
 fn internal(e: anyhow::Error) -> Response {
-    eprintln!("hf-image gateway: {e:#}");
+    eprintln!("hf-container gateway: {e:#}");
     oci_error(StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN", &format!("{e:#}"))
 }
 
@@ -523,7 +523,7 @@ mod tests {
     async fn requests_need_the_gateway_credentials() {
         let (base, endpoint) = gateway().await;
         let password = String::from_utf8(STANDARD.decode(&endpoint.auth).unwrap()).unwrap();
-        let password = password.strip_prefix("hf-image:").unwrap();
+        let password = password.strip_prefix("hf-container:").unwrap();
         assert_eq!(password.len(), 32);
         let http = reqwest::Client::new();
         let get = |path: &str, authorization: Option<String>| {
@@ -534,7 +534,7 @@ mod tests {
             }
         };
         let wrong = [
-            format!("Basic {}", STANDARD.encode("hf-image:not-the-password")),
+            format!("Basic {}", STANDARD.encode("hf-container:not-the-password")),
             format!("Basic {}x", endpoint.auth),
             format!("Bearer {}", endpoint.auth),
             endpoint.auth.clone(),
@@ -542,7 +542,7 @@ mod tests {
         for path in ["/v2/", "/v2/acme/app/manifests/v1", &format!("/v2/{password}/acme/app/manifests/v1")] {
             let refused = get(path, None).await.unwrap();
             assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{path}");
-            assert_eq!(refused.headers()[header::WWW_AUTHENTICATE], r#"Basic realm="hf-image""#);
+            assert_eq!(refused.headers()[header::WWW_AUTHENTICATE], r#"Basic realm="hf-container""#);
             for w in &wrong {
                 assert_eq!(get(path, Some(w.clone())).await.unwrap().status(), StatusCode::UNAUTHORIZED, "{path} {w}");
             }

@@ -2,7 +2,7 @@
 //! Xet deduplicates them chunk by chunk. A layer the registry already has (probed by diff_id) is
 //! never read; a new one is decompressed once and only its new chunks are uploaded. With
 //! `preserve_digests`, blobs and manifests are pushed byte for byte instead. The image is read from
-//! the daemon's store, an OCI layout, or another registry (`hf image copy`). A remote blob whose body
+//! the daemon's store, an OCI layout, or another registry (`hf container copy`). A remote blob whose body
 //! breaks off while it streams starts over from its first byte, a few times.
 
 use std::collections::{HashMap, HashSet};

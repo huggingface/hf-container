@@ -8,7 +8,7 @@ use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-/// The registry that gets the HF token without being listed in `HF_IMAGE_TOKEN_REGISTRIES`.
+/// The registry that gets the HF token without being listed in `HF_CONTAINER_TOKEN_REGISTRIES`.
 pub(crate) const HF_REGISTRY: &str = "https://cr.hf.co";
 /// The only realm `HF_REGISTRY` gets the HF token sent to.
 const HF_REALM: &str = "https://huggingface.co/api/registry/token";
@@ -24,7 +24,7 @@ pub struct Tokens {
     http: reqwest::Client,
     base: String,
     hf_token: Option<String>,
-    /// Listed in `HF_IMAGE_TOKEN_REGISTRIES`: the HF token goes to its realm.
+    /// Listed in `HF_CONTAINER_TOKEN_REGISTRIES`: the HF token goes to its realm.
     listed: bool,
     /// The registry's bearer challenge once probed: `None` when `/v2/` needs no token.
     challenge: Mutex<Option<Option<Challenge>>>,
@@ -43,7 +43,7 @@ impl Tokens {
             return (realm != HF_REALM).then(|| format!("{realm} is not the Hub's token endpoint"));
         }
         if !self.listed {
-            return Some("it goes only to cr.hf.co and the registries in HF_IMAGE_TOKEN_REGISTRIES".into());
+            return Some("it goes only to cr.hf.co and the registries in HF_CONTAINER_TOKEN_REGISTRIES".into());
         }
         let https = Url::parse(realm).is_ok_and(|u| u.scheme() == "https");
         (!https && !self.base.starts_with("http://")).then(|| format!("{realm} is not https"))
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(
             token_request(&realm, false).await.unwrap_err().to_string(),
             "the registry needs a token; the Hugging Face token was not sent: \
-             it goes only to cr.hf.co and the registries in HF_IMAGE_TOKEN_REGISTRIES"
+             it goes only to cr.hf.co and the registries in HF_CONTAINER_TOKEN_REGISTRIES"
         );
         assert_eq!(*seen.lock().unwrap(), [None]);
     }

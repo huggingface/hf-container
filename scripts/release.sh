@@ -12,7 +12,7 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 cd "$(dirname "$0")/.."
 branch="release/$version"
-pin=src/hf_image/_pin.py
+pin=src/hf_container/_pin.py
 if ! git diff --quiet HEAD; then
   echo "commit or stash your changes first" >&2
   exit 1

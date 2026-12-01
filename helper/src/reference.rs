@@ -68,9 +68,9 @@ impl ImageRef {
         format!("{}/{}:{}", self.registry, self.repo, self.tag_or_latest())
     }
 
-    /// Plain HTTP for loopback registries and those listed in `HF_IMAGE_INSECURE_REGISTRIES`.
+    /// Plain HTTP for loopback registries and those listed in `HF_CONTAINER_INSECURE_REGISTRIES`.
     pub fn base_url(&self) -> String {
-        let insecure = self.loopback() || self.listed("HF_IMAGE_INSECURE_REGISTRIES");
+        let insecure = self.loopback() || self.listed("HF_CONTAINER_INSECURE_REGISTRIES");
         format!("{}://{}", if insecure { "http" } else { "https" }, self.registry)
     }
 
@@ -83,9 +83,9 @@ impl ImageRef {
         host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
-    /// Listed in `HF_IMAGE_TOKEN_REGISTRIES`: gets the HF token besides cr.hf.co.
+    /// Listed in `HF_CONTAINER_TOKEN_REGISTRIES`: gets the HF token besides cr.hf.co.
     pub fn gets_token(&self) -> bool {
-        self.listed("HF_IMAGE_TOKEN_REGISTRIES")
+        self.listed("HF_CONTAINER_TOKEN_REGISTRIES")
     }
 
     /// In the registries the environment variable `var` lists.

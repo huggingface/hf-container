@@ -12,7 +12,7 @@ use crate::auth::{HF_REGISTRY, Tokens};
 use crate::oci::{MANIFEST_ACCEPT, sha256};
 use crate::reference::ImageRef;
 
-const USER_AGENT: &str = concat!("hf-image/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("hf-container/", env!("CARGO_PKG_VERSION"));
 /// The largest manifest read, as containerd's.
 pub const MAX_MANIFEST: u64 = 4 << 20;
 /// Where a repository on cr.hf.co is created.

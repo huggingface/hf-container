@@ -1,4 +1,4 @@
-"""The helper container: the Linux `hf-image-helper` that the CLI runs next to the Docker daemon (in
+"""The helper container: the Linux `hf-container-helper` that the CLI runs next to the Docker daemon (in
 its VM on macOS, in rootlesskit's namespace for rootless Docker), where containerd's socket and
 BuildKit's network are local. The HF token is the first line of its stdin; the next line, or EOF,
 stops it. It prints its results as JSON lines."""
@@ -19,18 +19,18 @@ from ._pin import HELPER_IMAGE
 from .docker import Daemon, anonymous, image_exists
 from .progress import Progress
 
-CACHE_VOLUME = "hf-image-cache"
-"""Named volume holding the Xet caches (`HF_IMAGE_CACHE_VOLUME` overrides)."""
+CACHE_VOLUME = "hf-container-cache"
+"""Named volume holding the Xet caches (`HF_CONTAINER_CACHE_VOLUME` overrides)."""
 CACHE_DIR = "/cache"
-CONTAINERD_SOCKET = "/run/hf-image/containerd.sock"
+CONTAINERD_SOCKET = "/run/hf-container/containerd.sock"
 LAYOUT = "/layout"
 """Where an OCI layout is mounted."""
 FORWARDED = (
-    "HF_IMAGE_CONCURRENCY",
-    "HF_IMAGE_CHUNK_CACHE_BYTES",
-    "HF_IMAGE_INSECURE_REGISTRIES",
-    "HF_IMAGE_TOKEN_REGISTRIES",
-    "HF_IMAGE_LOG",
+    "HF_CONTAINER_CONCURRENCY",
+    "HF_CONTAINER_CHUNK_CACHE_BYTES",
+    "HF_CONTAINER_INSECURE_REGISTRIES",
+    "HF_CONTAINER_TOKEN_REGISTRIES",
+    "HF_CONTAINER_LOG",
 )
 """Settings the helper inherits, passed by name so values stay off the command line."""
 
@@ -68,7 +68,7 @@ class Helper:
     """Runs helper containers against one daemon's image store, or none (`copy`)."""
 
     def __init__(self, daemon: Daemon | None, network: str = "host", env: dict[str, str] | None = None):
-        self.image = os.environ.get("HF_IMAGE_HELPER_IMAGE") or HELPER_IMAGE
+        self.image = os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
         self.daemon = daemon
         self.network = network
         """`docker run --network`: BuildKit's network, or the daemon's."""
@@ -76,7 +76,7 @@ class Helper:
         """Set in the helper's environment: options that a helper older than this CLI ignores."""
 
     def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
-        volume = os.environ.get("HF_IMAGE_CACHE_VOLUME") or CACHE_VOLUME
+        volume = os.environ.get("HF_CONTAINER_CACHE_VOLUME") or CACHE_VOLUME
         cmd = ["docker", "run", "--rm", "-i", "--init", "--network", self.network]
         store = layout is None and self.daemon is not None
         if store:

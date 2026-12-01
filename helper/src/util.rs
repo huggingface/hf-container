@@ -33,9 +33,9 @@ pub fn secs(d: Duration) -> String {
     format!("{:.1}s", d.as_secs_f64())
 }
 
-/// Concurrent layer transfers (`HF_IMAGE_CONCURRENCY`).
+/// Concurrent layer transfers (`HF_CONTAINER_CONCURRENCY`).
 pub fn concurrency() -> usize {
-    std::env::var("HF_IMAGE_CONCURRENCY").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(6)
+    std::env::var("HF_CONTAINER_CONCURRENCY").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(6)
 }
 
 #[cfg(test)]

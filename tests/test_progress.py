@@ -5,8 +5,8 @@ import shutil
 
 import pytest
 
-from hf_image.helper import Running
-from hf_image.progress import Progress, human
+from hf_container.helper import Running
+from hf_container.progress import Progress, human
 
 
 class Terminal(io.StringIO):

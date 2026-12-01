@@ -72,7 +72,7 @@ impl Containerd {
 
     /// Protects everything written through the returned handle until [`Containerd::release`].
     pub async fn leased(mut self) -> anyhow::Result<Self> {
-        let id = format!("hf-image-{}", uuid::Uuid::new_v4());
+        let id = format!("hf-container-{}", uuid::Uuid::new_v4());
         let expire = rfc3339(SystemTime::now() + LEASE_TTL);
         let labels = HashMap::from([("containerd.io/gc.expire".to_string(), expire)]);
         LeasesClient::new(self.channel.clone()).create(self.req(CreateRequest { id: id.clone(), labels })).await?;
@@ -165,7 +165,7 @@ impl Containerd {
         labels: HashMap<String, String>,
         data: impl Stream<Item = anyhow::Result<Bytes>>,
     ) -> anyhow::Result<bool> {
-        let reference = format!("hf-image-{}-{}", digest.trim_start_matches("sha256:"), uuid::Uuid::new_v4());
+        let reference = format!("hf-container-{}-{}", digest.trim_start_matches("sha256:"), uuid::Uuid::new_v4());
         let (tx, rx) = mpsc::channel::<WriteContentRequest>(4);
         let request = |action: WriteAction, offset: u64| WriteContentRequest {
             action: action as i32,

@@ -43,7 +43,7 @@ class Daemon:
                 "Docker is not using the containerd image store; enable it "
                 '(`"features": {"containerd-snapshotter": true}` in daemon.json)'
             )
-        address = os.environ.get("HF_IMAGE_CONTAINERD_ADDRESS") or cd["Address"]
+        address = os.environ.get("HF_CONTAINER_CONTAINERD_ADDRESS") or cd["Address"]
         return cls(
             containerd=address.removeprefix("unix://"),
             namespace=cd["Namespaces"]["Containers"],
@@ -152,7 +152,7 @@ def credentials(registry: str, auth: str) -> Iterator[dict[str, str]]:
     config["auths"] = {**(auths if isinstance(auths, dict) else {}), registry: {"auth": auth}}
     # An empty helper makes the CLI read this registry from `auths`, even with a `credsStore`.
     config["credHelpers"] = {**(helpers if isinstance(helpers, dict) else {}), registry: ""}
-    with tempfile.TemporaryDirectory(prefix="hf-image-docker-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="hf-container-docker-") as tmp:
         fd = os.open(Path(tmp) / "config.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(config, f)
@@ -167,7 +167,7 @@ def anonymous() -> Iterator[dict[str, str]]:
     """An environment where the `docker` CLI sends no registry credentials, on the same context."""
     user, config = user_config()
     context = config.get("currentContext")
-    with tempfile.TemporaryDirectory(prefix="hf-image-docker-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="hf-container-docker-") as tmp:
         (Path(tmp) / "config.json").write_text(json.dumps({"currentContext": context} if context else {}))
         if (user / "contexts").is_dir():
             (Path(tmp) / "contexts").symlink_to(user / "contexts")

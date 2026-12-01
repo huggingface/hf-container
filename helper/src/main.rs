@@ -1,15 +1,15 @@
 use clap::Parser;
-use hf_image_helper::containerd::Store;
-use hf_image_helper::op::Op;
+use hf_container_helper::containerd::Store;
+use hf_container_helper::op::Op;
 use tracing_subscriber::EnvFilter;
 
 /// musl's allocator maps and unmaps every large buffer: transfers spent most of their CPU in it.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The data plane of `hf image`, run by the CLI as a container next to the Docker daemon.
+/// The data plane of `hf container`, run by the CLI as a container next to the Docker daemon.
 #[derive(Parser)]
-#[command(name = "hf-image-helper", version)]
+#[command(name = "hf-container-helper", version)]
 struct Cli {
     /// containerd's socket, for ops on the daemon's image store (OCI layout ops and `copy` run
     /// without it).
@@ -37,7 +37,7 @@ impl Cli {
 async fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(EnvFilter::try_from_env("HF_IMAGE_LOG").unwrap_or_else(|_| EnvFilter::new("warn")))
+        .with_env_filter(EnvFilter::try_from_env("HF_CONTAINER_LOG").unwrap_or_else(|_| EnvFilter::new("warn")))
         .init();
     let cli = Cli::parse();
     let store = cli.store();
@@ -59,14 +59,14 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Cli {
-        Cli::try_parse_from(std::iter::once("hf-image-helper").chain(args.iter().copied())).unwrap()
+        Cli::try_parse_from(std::iter::once("hf-container-helper").chain(args.iter().copied())).unwrap()
     }
 
     /// The command lines the CLI sends (see tests/test_helper.py).
     #[test]
     fn cli_command_lines() {
         let store =
-            ["--containerd", "/run/hf-image/containerd.sock", "--namespace", "moby", "--snapshotter", "overlayfs"];
+            ["--containerd", "/run/hf-container/containerd.sock", "--namespace", "moby", "--snapshotter", "overlayfs"];
         let cli =
             parse(&[&store[..], &["pull", "cr.hf.co/a/b:v1", "--platform", "linux/arm64", "--if-stale"]].concat());
         assert_eq!(cli.store().unwrap().namespace, "moby");
@@ -76,7 +76,7 @@ mod tests {
         // Set by the CLI in the helper's environment, which older helpers ignore (see below).
         let pull = Cli::command().find_subcommand("pull").unwrap().clone();
         let asked = pull.get_arguments().find(|a| a.get_id() == "platform_asked").unwrap();
-        assert_eq!(asked.get_env(), Some(std::ffi::OsStr::new("HF_IMAGE_PLATFORM_ASKED")));
+        assert_eq!(asked.get_env(), Some(std::ffi::OsStr::new("HF_CONTAINER_PLATFORM_ASKED")));
 
         let cli = parse(&[
             "pull",
@@ -108,15 +108,17 @@ mod tests {
         let cli = parse(&[&store[..], &["untag", "cr.hf.co/a/b:v1"]].concat());
         assert!(matches!(cli.op, Op::Untag { ref image } if image == "cr.hf.co/a/b:v1"));
 
-        assert!(Cli::try_parse_from(["hf-image-helper", "pull", "x", "--platform", "p", "--owner", "0:0"]).is_err());
+        assert!(
+            Cli::try_parse_from(["hf-container-helper", "pull", "x", "--platform", "p", "--owner", "0:0"]).is_err()
+        );
     }
 
-    /// The CLI sends `HF_IMAGE_PLATFORM_ASKED=1`. Clap reads the process environment, and setting it
+    /// The CLI sends `HF_CONTAINER_PLATFORM_ASKED=1`. Clap reads the process environment, and setting it
     /// here would race the other tests: this test runs itself again in a child process with it set.
     #[test]
     fn the_platform_asked_variable_reads_as_the_cli_sends_it() {
         let name = "tests::the_platform_asked_variable_reads_as_the_cli_sends_it";
-        if let Ok(value) = std::env::var("HF_IMAGE_PLATFORM_ASKED") {
+        if let Ok(value) = std::env::var("HF_CONTAINER_PLATFORM_ASKED") {
             let cli = parse(&["pull", "cr.hf.co/a/b:v1", "--platform", "linux/arm64", "--if-stale"]);
             assert!(matches!(cli.op, Op::Pull { platform_asked, .. } if platform_asked == (value == "1")));
             return;
@@ -124,7 +126,7 @@ mod tests {
         for value in ["1", "0"] {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--quiet"])
-                .env("HF_IMAGE_PLATFORM_ASKED", value)
+                .env("HF_CONTAINER_PLATFORM_ASKED", value)
                 .output()
                 .unwrap();
             assert!(child.status.success(), "{value}: {}", String::from_utf8_lossy(&child.stdout));

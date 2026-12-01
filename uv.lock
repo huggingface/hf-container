@@ -95,7 +95,7 @@ wheels = [
 ]
 
 [[package]]
-name = "hf-image"
+name = "hf-container"
 version = "0.6.1"
 source = { editable = "." }
 dependencies = [

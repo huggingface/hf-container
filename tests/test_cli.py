@@ -13,7 +13,7 @@ from .test_docker import INFO
 
 DIGEST = "sha256:" + "a" * 64
 BUILT = "sha256:" + "b" * 64
-GATEWAY_AUTH = base64.b64encode(b"hf-image:s3cr3t").decode()
+GATEWAY_AUTH = base64.b64encode(b"hf-container:s3cr3t").decode()
 FAKE_DOCKER = f"""#!{sys.executable}
 import json, os, sys
 args = sys.argv[1:]
@@ -53,18 +53,18 @@ else:
 
 @pytest.fixture
 def hfi(tmp_path: Path):
-    """Runs `hf image <args>`; returns the result and the docker calls."""
+    """Runs `hf container <args>`; returns the result and the docker calls."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(FAKE_DOCKER)
     (bin_dir / "docker").chmod(0o755)
     log = tmp_path / "docker.log"
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_IMAGE_", "HF_XET_", "BUILDX_", "DOCKER_"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_CONTAINER_", "HF_XET_", "BUILDX_", "DOCKER_"))}
     env |= {"PATH": f"{bin_dir}:{env['PATH']}", "FAKE_DOCKER_LOG": str(log), "HF_TOKEN": "hf_test"}
-    env |= {"HF_IMAGE_HELPER_IMAGE": "helper:test", "DOCKER_CONFIG": str(tmp_path / "no-docker-config")}
+    env |= {"HF_CONTAINER_HELPER_IMAGE": "helper:test", "DOCKER_CONFIG": str(tmp_path / "no-docker-config")}
 
     def run(*args: str, **extra_env: str):
-        cli = [sys.executable, "-c", "from hf_image.cli import main; main()", *args]
+        cli = [sys.executable, "-c", "from hf_container.cli import main; main()", *args]
         done = subprocess.run(cli, env=env | extra_env, capture_output=True, text=True, cwd=tmp_path)
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         log.unlink(missing_ok=True)
@@ -151,13 +151,13 @@ def test_run(hfi):
     done, (helper, run) = hfi("run", *args)
     assert done.returncode == 0, done.stderr
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/aarch64", "--if-stale"]
-    assert not any("HF_IMAGE_PLATFORM_ASKED" in a for a in helper["args"])
+    assert not any("HF_CONTAINER_PLATFORM_ASKED" in a for a in helper["args"])
     assert run["args"] == ["run", *args]
 
 
 def test_run_pulls_the_platform_it_runs(hfi):
     # Asked for: the helper checks the local image has it. In its environment, which older helpers ignore.
-    asked = ["-e", "HF_IMAGE_PLATFORM_ASKED=1", "helper:test"]
+    asked = ["-e", "HF_CONTAINER_PLATFORM_ASKED=1", "helper:test"]
     _, (helper, _) = hfi("run", "--platform=linux/amd64", "cr.hf.co/a/b:v1", "--platform", "x")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
     assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
@@ -239,7 +239,7 @@ def test_build_hands_the_gateway_credentials_through_a_private_docker_config(hfi
 
 def test_build_sets_its_own_output(hfi):
     done, calls = hfi("build", "-t", "cr.hf.co/a/b:v1", "--push", "ctx")
-    assert done.returncode == 1 and "--push is set by hf image build" in done.stderr
+    assert done.returncode == 1 and "--push is set by hf container build" in done.stderr
     assert calls == []
 
 
@@ -250,6 +250,6 @@ def test_helper_exit_code(hfi):
 
 
 def test_windows_is_refused():
-    code = "import sys; from hf_image.cli import main; sys.platform = 'win32'; main()"
+    code = "import sys; from hf_container.cli import main; sys.platform = 'win32'; main()"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert (done.returncode, done.stderr) == (1, "error: hf image does not support Windows yet\n")
+    assert (done.returncode, done.stderr) == (1, "error: hf container does not support Windows yet\n")

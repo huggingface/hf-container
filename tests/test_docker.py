@@ -1,7 +1,7 @@
 import click
 import pytest
 
-from hf_image.docker import Builder, Daemon, full_name
+from hf_container.docker import Builder, Daemon, full_name
 
 INFO = {
     "Driver": "overlayfs",
@@ -14,11 +14,11 @@ INFO = {
 
 
 def test_daemon(monkeypatch):
-    monkeypatch.delenv("HF_IMAGE_CONTAINERD_ADDRESS", raising=False)
+    monkeypatch.delenv("HF_CONTAINER_CONTAINERD_ADDRESS", raising=False)
     d = Daemon.parse(INFO)
     assert d == Daemon("/run/containerd/containerd.sock", "moby", "overlayfs", "linux/aarch64", rootless=False)
     assert Daemon.parse({**INFO, "SecurityOptions": ["name=rootless"]}).rootless
-    monkeypatch.setenv("HF_IMAGE_CONTAINERD_ADDRESS", "/elsewhere.sock")
+    monkeypatch.setenv("HF_CONTAINER_CONTAINERD_ADDRESS", "/elsewhere.sock")
     assert Daemon.parse(INFO).containerd == "/elsewhere.sock"
 
 

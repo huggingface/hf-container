@@ -1,7 +1,7 @@
 import click
 import pytest
 
-from hf_image.reference import ImageRef
+from hf_container.reference import ImageRef
 
 
 def test_parses_references():

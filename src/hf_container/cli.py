@@ -1,4 +1,4 @@
-"""`hf image`: the commands. The data plane runs in the helper container (see `helper`)."""
+"""`hf container`: the commands. The data plane runs in the helper container (see `helper`)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .helper import LAYOUT, Failed, Helper, Layout
 from .reference import ImageRef
 
 BUILD_FLAGS = ("--push", "--load", "--output", "-o")
-"""`docker buildx build` flags that `hf image build` sets."""
+"""`docker buildx build` flags that `hf container build` sets."""
 PASSTHROUGH = {"ignore_unknown_options": True, "allow_interspersed_args": False}
 
 
@@ -25,9 +25,9 @@ PASSTHROUGH = {"ignore_unknown_options": True, "allow_interspersed_args": False}
 @click.option(
     "--token",
     help="Hugging Face token (default: HF_TOKEN, then the token `hf auth login` saved). "
-    "Sent only to cr.hf.co and the registries in HF_IMAGE_TOKEN_REGISTRIES.",
+    "Sent only to cr.hf.co and the registries in HF_CONTAINER_TOKEN_REGISTRIES.",
 )
-@click.version_option(package_name="hf-image")
+@click.version_option(package_name="hf-container")
 @click.pass_context
 def cli(ctx: click.Context, token: str | None) -> None:
     """Fast build, push, pull and run on the Hugging Face registry."""
@@ -72,7 +72,7 @@ def build(token: str | None, tag: str, args: tuple[str, ...]) -> None:
     ARGS go to `docker buildx build` (context, -f, --platform, --build-arg...).
     """
     if own := next((a for a in args if a.split("=")[0] in BUILD_FLAGS), None):
-        raise click.ClickException(f"{own} is set by hf image build")
+        raise click.ClickException(f"{own} is set by hf container build")
     image = ImageRef.parse(tag)
     start = time.monotonic()
     with ThreadPoolExecutor(2) as pool:
@@ -192,7 +192,7 @@ def run(token: str | None, args: tuple[str, ...]) -> None:
     daemon = Daemon.detect()
     platform, asked = pick_platform(docker.option(list(args[:at]), "--platform"), daemon)
     # Docker runs no other platform than one asked for: the helper then checks the local image has it.
-    helper = Helper(daemon, env={"HF_IMAGE_PLATFORM_ASKED": "1"} if asked else None)
+    helper = Helper(daemon, env={"HF_CONTAINER_PLATFORM_ASKED": "1"} if asked else None)
     helper.run(["pull", str(image), "--platform", platform, "--if-stale"], hf_token(token))
     sys.stdout.flush()
     sys.stderr.flush()
@@ -206,7 +206,7 @@ def delete(token: str | None, image: str) -> None:
     """Delete an image from the registry by digest, once no tag references it."""
     ref = ImageRef.parse(image)
     if not ref.digest:
-        raise click.ClickException(f"{image}: delete takes a digest (remove tags with hf image untag)")
+        raise click.ClickException(f"{image}: delete takes a digest (remove tags with hf container untag)")
     digest = Helper(Daemon.detect()).run(["delete", str(ref)], hf_token(token))["digest"]
     click.echo(f"deleted {ref.registry}/{ref.repo}@{digest}", err=True)
     click.echo(digest)
@@ -243,8 +243,8 @@ def human_bytes(n: int) -> str:
 
 def main() -> None:
     if sys.platform == "win32":
-        sys.exit("error: hf image does not support Windows yet")
+        sys.exit("error: hf container does not support Windows yet")
     try:
-        cli(prog_name="hf image")
+        cli(prog_name="hf container")
     except Failed as e:
         sys.exit(e.code)

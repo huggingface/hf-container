@@ -6,7 +6,7 @@
 //! registry never hears of it, and a new attempt at the same bytes deduplicates against what it sent.
 //! Left unfinished, it would trip an assert of xet-core's debug builds at commit.
 //!
-//! Downloads skip xet-core's chunk cache unless `HF_IMAGE_CHUNK_CACHE_BYTES` sizes it: it makes
+//! Downloads skip xet-core's chunk cache unless `HF_CONTAINER_CHUNK_CACHE_BYTES` sizes it: it makes
 //! re-pulls of rebuilt layers cheaper, but a cold pull writes every layer twice.
 
 use std::sync::Arc;
@@ -79,7 +79,7 @@ impl Xet {
     }
 
     pub async fn downloader(&self) -> anyhow::Result<Downloader> {
-        let size: u64 = std::env::var("HF_IMAGE_CHUNK_CACHE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let size: u64 = std::env::var("HF_CONTAINER_CHUNK_CACHE_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         let dir = xet_cache_root().join("chunk-cache");
         let counts = Arc::new(CacheCounts::default());
         let cache = if size > 0 {

@@ -1,10 +1,10 @@
 [package]
-name = "hf-image-helper"
+name = "hf-container-helper"
 version = "0.6.1"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The data plane of `hf image`: Xet transfers, containerd and the build endpoint, next to the Docker daemon"
+description = "The data plane of `hf container`: Xet transfers, containerd and the build endpoint, next to the Docker daemon"
 
 [dependencies]
 anyhow = "1"

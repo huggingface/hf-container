@@ -1,4 +1,4 @@
-//! `hf-image-helper`: the data plane of `hf image`, run as a container next to the Docker daemon.
+//! `hf-container-helper`: the data plane of `hf container`, run as a container next to the Docker daemon.
 //! Layers are stored as uncompressed tar in Xet and moved chunk by chunk.
 
 pub mod auth;

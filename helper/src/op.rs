@@ -1,4 +1,4 @@
-//! What the helper runs for the `hf image` CLI, next to the Docker daemon (in its VM on macOS, in
+//! What the helper runs for the `hf container` CLI, next to the Docker daemon (in its VM on macOS, in
 //! rootlesskit's namespace for rootless Docker), where containerd's socket and BuildKit's network
 //! are local. The HF token is the first line of stdin; the next line, or EOF, stops it. Results are
 //! JSON lines on stdout.
@@ -30,7 +30,7 @@ pub enum Op {
         if_stale: bool,
         /// `--platform` was asked for, not the daemon's. An environment variable, so that a CLI
         /// newer than its helper never sends an argument the helper refuses.
-        #[arg(long, env = "HF_IMAGE_PLATFORM_ASKED", value_parser = clap::builder::FalseyValueParser::new())]
+        #[arg(long, env = "HF_CONTAINER_PLATFORM_ASKED", value_parser = clap::builder::FalseyValueParser::new())]
         platform_asked: bool,
         #[arg(long)]
         output: Option<PathBuf>,
@@ -168,10 +168,10 @@ impl Op {
             false => format!("  index {} (tagged {})", i.digest, i.tags.join(", ")),
         }));
         lines.push("remove them first:".into());
-        lines.extend(refs.tags.iter().map(|t| format!("  hf image untag {name}:{t}")));
+        lines.extend(refs.tags.iter().map(|t| format!("  hf container untag {name}:{t}")));
         for i in &refs.indexes {
-            lines.extend(i.tags.iter().map(|t| format!("  hf image untag {name}:{t}")));
-            lines.push(format!("  hf image delete {name}@{}", i.digest));
+            lines.extend(i.tags.iter().map(|t| format!("  hf container untag {name}:{t}")));
+            lines.push(format!("  hf container delete {name}@{}", i.digest));
         }
         anyhow!(lines.join("\n"))
     }
@@ -260,9 +260,9 @@ mod tests {
                 "  tag arm64".into(),
                 format!("  index {i} (tagged multi)"),
                 "remove them first:".into(),
-                "  hf image untag cr.hf.co/acme/app:arm64".into(),
-                "  hf image untag cr.hf.co/acme/app:multi".into(),
-                format!("  hf image delete cr.hf.co/acme/app@{i}"),
+                "  hf container untag cr.hf.co/acme/app:arm64".into(),
+                "  hf container untag cr.hf.co/acme/app:multi".into(),
+                format!("  hf container delete cr.hf.co/acme/app@{i}"),
             ]
             .join("\n")
         );
