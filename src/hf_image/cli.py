@@ -162,7 +162,7 @@ def pull(token: str | None, image: str, platform: str | None, output: Path | Non
 @click.argument("args", nargs=-1, required=True, type=click.UNPROCESSED)
 @click.pass_obj
 def run(token: str | None, args: tuple[str, ...]) -> None:
-    """`docker run`, pulling first (fast) when the local image is missing or stale."""
+    """`docker run`, pulling first (fast) when the local image is missing, stale or lacks the platform."""
     at = next((i for i, a in enumerate(args) if not a.startswith("-") and parse_or_none(a)), None)
     if at is None:
         raise click.ClickException("no <registry>/<namespace>/<name> image in the arguments")
