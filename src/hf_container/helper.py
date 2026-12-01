@@ -1,7 +1,8 @@
 """The helper container: the Linux `hf-container-helper` that the CLI runs next to the Docker daemon (in
 its VM on macOS, in rootlesskit's namespace for rootless Docker), where containerd's socket and
-BuildKit's network are local. The HF token is the first line of its stdin; the next line, or EOF,
-stops it. It prints its results as JSON lines."""
+BuildKit's network are local. The HF token is the first line of its stdin; for `copy`, the second is
+the source registry's Docker login (JSON). The next line, or EOF, stops it. It prints its results as
+JSON lines."""
 
 from __future__ import annotations
 
@@ -109,9 +110,14 @@ class Helper:
             subprocess.run(["docker", "pull", "-q", self.image], env=native(env), capture_output=True)
 
     def start(
-        self, op: list[str], token: str | None, layout: Layout | None = None, progress: Progress | None = None
+        self,
+        op: list[str],
+        token: str | None,
+        layout: Layout | None = None,
+        progress: Progress | None = None,
+        lines: tuple[str, ...] = (),
     ) -> Running:
-        """Starts `op` and hands it the token; with `progress`, its stderr is printed above it."""
+        """Starts `op` and hands it the token, then `lines`; with `progress`, its stderr is printed above it."""
         try:
             self.fetch()
             proc = subprocess.Popen(
@@ -126,12 +132,13 @@ class Helper:
         except FileNotFoundError as e:
             raise click.ClickException("failed to run docker (is Docker installed?)") from e
         running = Running(proc, progress)
-        running.send(token or "")
+        for line in (token or "", *lines):
+            running.send(line)
         return running
 
-    def run(self, op: list[str], token: str | None, layout: Layout | None = None) -> dict:
+    def run(self, op: list[str], token: str | None, layout: Layout | None = None, lines: tuple[str, ...] = ()) -> dict:
         """Runs `op` to completion, drawing its progress; returns its result."""
-        with self.start(op, token, layout, Progress()) as running:
+        with self.start(op, token, layout, Progress(), lines) as running:
             return running.result(running.wait())
 
 

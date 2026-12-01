@@ -20,6 +20,7 @@ use futures::{StreamExt, TryStreamExt};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc};
 
+use crate::auth::Login;
 use crate::containerd::{Containerd, Store};
 use crate::oci::{self, Compression, Descriptor, Index, Manifest, diff_ids, is_index, sha256};
 use crate::progress::{self, Bar, Layer};
@@ -38,11 +39,12 @@ pub struct PushOpts {
     pub preserve_digests: bool,
 }
 
-/// The image to push: in a daemon's store, an OCI layout, or another registry.
+/// The image to push: in a daemon's store, an OCI layout, or another registry (with what `docker
+/// login` saved for it, if anything).
 pub enum Origin {
     Store { store: Store, name: String },
     Layout(PathBuf),
-    Registry(ImageRef),
+    Registry(ImageRef, Option<Login>),
 }
 
 /// Where the image to push is read from.
@@ -194,9 +196,9 @@ struct Remote {
 }
 
 impl Remote {
-    /// `hf_token` reaches only the registries `Tokens` gives it to.
-    fn new(image: &ImageRef, hf_token: Option<String>) -> anyhow::Result<Self> {
-        Ok(Self { image: image.clone(), registry: Registry::new(image, hf_token, false)? })
+    /// `hf_token` and `login` reach only the registries `Tokens` gives them to.
+    fn new(image: &ImageRef, hf_token: Option<String>, login: Option<Login>) -> anyhow::Result<Self> {
+        Ok(Self { image: image.clone(), registry: Registry::source(image, hf_token, login)? })
     }
 }
 
@@ -315,7 +317,7 @@ pub async fn push(opts: &PushOpts) -> anyhow::Result<String> {
     let source: Box<dyn Source> = match &opts.from {
         Origin::Layout(dir) => Box::new(Layout { dir: dir.clone() }),
         Origin::Store { store, name } => Box::new(LocalImage { cd: store.connect().await?, name: name.clone() }),
-        Origin::Registry(image) => Box::new(Remote::new(image, opts.token.clone())?),
+        Origin::Registry(image, login) => Box::new(Remote::new(image, opts.token.clone(), login.clone())?),
     };
     let registry = Registry::new(&opts.image, opts.token.clone(), true)?;
     let xet = Xet::new(registry.clone())?;
@@ -336,7 +338,7 @@ pub async fn push(opts: &PushOpts) -> anyhow::Result<String> {
     let read = meter.finish().await;
     // From a registry, bytes are uploaded as they are downloaded: the window times the download.
     let upload_secs = match opts.from {
-        Origin::Registry(_) => 0.0,
+        Origin::Registry(..) => 0.0,
         _ => read.first.map_or(0.0, |f| f.elapsed().as_secs_f64()),
     };
     let (plan, sent) = plan?;
@@ -936,7 +938,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let image = ImageRef::parse_source(&format!("{addr}/acme/app:v1")).unwrap();
-        (Remote::new(&image, None).unwrap(), asked)
+        (Remote::new(&image, None, None).unwrap(), asked)
     }
 
     /// An index of an image manifest and its attestation; returns the index, then both manifest digests.
@@ -1080,7 +1082,12 @@ mod tests {
     }
 
     fn copy(image: &ImageRef, source: &Remote, preserve_digests: bool) -> PushOpts {
-        PushOpts { image: image.clone(), token: None, from: Origin::Registry(source.image.clone()), preserve_digests }
+        PushOpts {
+            image: image.clone(),
+            token: None,
+            from: Origin::Registry(source.image.clone(), None),
+            preserve_digests,
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

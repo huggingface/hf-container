@@ -8,7 +8,7 @@ use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{HF_REGISTRY, Tokens};
+use crate::auth::{HF_REGISTRY, Login, Tokens};
 use crate::oci::{MANIFEST_ACCEPT, sha256};
 use crate::reference::ImageRef;
 
@@ -126,6 +126,22 @@ pub struct Registry {
 impl Registry {
     pub fn new(r: &ImageRef, hf_token: Option<String>, push: bool) -> anyhow::Result<Arc<Self>> {
         let api = Self::api_client()?;
+        let tokens = Tokens::new(api.clone(), r.base_url(), hf_token, r.gets_token());
+        Self::with(r, api, tokens, push)
+    }
+
+    /// A registry `copy` reads: with the HF token where it goes (cr.hf.co, `HF_CONTAINER_TOKEN_REGISTRIES`),
+    /// else with `login`, what `docker login` saved for it.
+    pub fn source(r: &ImageRef, hf_token: Option<String>, login: Option<Login>) -> anyhow::Result<Arc<Self>> {
+        let api = Self::api_client()?;
+        let tokens = match r.base_url() == HF_REGISTRY || r.gets_token() {
+            true => Tokens::new(api.clone(), r.base_url(), hf_token, r.gets_token()),
+            false => Tokens::docker(api.clone(), r.base_url(), login, r.docker_login()),
+        };
+        Self::with(r, api, tokens, false)
+    }
+
+    fn with(r: &ImageRef, api: reqwest::Client, tokens: Tokens, push: bool) -> anyhow::Result<Arc<Self>> {
         let blobs = Self::api_builder().http1_only().build()?;
         let download = reqwest::Client::builder()
             .user_agent(USER_AGENT)
@@ -135,7 +151,7 @@ impl Registry {
         let base = r.base_url();
         let actions = if push { "pull,push" } else { "pull" };
         Ok(Arc::new(Self {
-            tokens: Tokens::new(api.clone(), base.clone(), hf_token, r.gets_token()),
+            tokens,
             api,
             blobs,
             download,
@@ -148,22 +164,34 @@ impl Registry {
         }))
     }
 
-    /// `resp` when it succeeded; a 401 that a fresh token didn't fix is [`Self::denied`].
+    /// `resp` when it succeeded; a 401 that a fresh token didn't fix is [`Self::denied`], and so is a
+    /// 403 from a registry `copy` reads with Docker's login.
     async fn checked(&self, resp: Response, what: &str) -> anyhow::Result<Response> {
-        if resp.status() == StatusCode::UNAUTHORIZED {
+        let forbidden = resp.status() == StatusCode::FORBIDDEN && self.tokens.docker_login().is_some();
+        if resp.status() == StatusCode::UNAUTHORIZED || forbidden {
             return Err(self.denied(&resp.text().await.unwrap_or_default()));
         }
         check(resp, what).await
     }
 
     /// A refused request, explained: on cr.hf.co, what the Hugging Face token lacks; elsewhere, the
-    /// registry's message.
+    /// registry's message, and for a registry `copy` reads, how to log in with Docker.
     fn denied(&self, body: &str) -> anyhow::Error {
         let name = &self.name;
         if self.base != HF_REGISTRY {
             let message = oci_error(body).map(|(_, m)| m).filter(|m| !m.is_empty());
+            let message = message.as_deref().unwrap_or("access denied");
             let verb = if self.write { "write to" } else { "read" };
-            return anyhow!("cannot {verb} {name}: {}", message.as_deref().unwrap_or("access denied"));
+            return match self.tokens.docker_login() {
+                None => anyhow!("cannot {verb} {name}: {message}"),
+                Some((command, None)) => {
+                    anyhow!("cannot {verb} {name}: {message}; if it is private, log in with `{command}`")
+                }
+                Some((command, Some(login))) => anyhow!(
+                    "cannot {verb} {name} as {} (Docker's login, from `{command}`): {message}",
+                    login.username()
+                ),
+            };
         }
         let namespace = self.repo.split('/').next().unwrap_or_default();
         match (self.write, self.tokens.has_hf_token()) {
@@ -221,8 +249,8 @@ impl Registry {
     ) -> anyhow::Result<Response> {
         for attempt in 0..2 {
             let mut req = build(client);
-            if let Some(t) = self.tokens.token(&self.scope).await? {
-                req = req.bearer_auth(t);
+            if let Some(auth) = self.tokens.authorization(&self.scope).await? {
+                req = req.header(header::AUTHORIZATION, auth);
             }
             let resp = req.send().await.context("registry request failed")?;
             if resp.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
@@ -713,6 +741,76 @@ mod tests {
         assert_eq!(err, "manifest fetch: redirected from http to https");
         let err = registry.manifest("v4").await.err().unwrap();
         assert_eq!(format!("{err:#}"), "manifest fetch: a redirect without a Location: redirect");
+    }
+
+    /// A loopback registry that, like Docker Hub, gives anyone a token and serves `acme/app:v1` only
+    /// to a token got with `octo:p4ss`; the `Authorization` of each request it got.
+    async fn private_registry() -> (ImageRef, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let challenge = format!(r#"Bearer realm="http://{addr}/token",service="registry""#);
+        let record = seen.clone();
+        let app = Router::new()
+            .route(
+                "/v2/",
+                get(move || async move { (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]) }),
+            )
+            .route(
+                "/token",
+                get(|headers: HeaderMap| async move {
+                    let login = headers.get(header::AUTHORIZATION).is_some_and(|v| v == "Basic b2N0bzpwNHNz");
+                    format!(r#"{{"token":"{}"}}"#, if login { "octo" } else { "anonymous" })
+                }),
+            )
+            .route(
+                "/v2/{ns}/{name}/manifests/{reference}",
+                get(|headers: HeaderMap| async move {
+                    match headers.get(header::AUTHORIZATION).is_some_and(|v| v == "Bearer octo") {
+                        true => {
+                            ([(header::CONTENT_TYPE, "application/vnd.oci.image.index.v1+json")], "{}").into_response()
+                        }
+                        false => (
+                            StatusCode::UNAUTHORIZED,
+                            r#"{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}"#,
+                        )
+                            .into_response(),
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let auth = req.headers().get(header::AUTHORIZATION).map(|v| v.to_str().unwrap().to_string());
+                record.lock().unwrap().extend(auth);
+                next.run(req)
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (ImageRef::parse(&format!("{addr}/acme/app")).unwrap(), seen)
+    }
+
+    #[tokio::test]
+    async fn a_source_is_read_with_docker_login_and_never_the_hf_token() {
+        let (image, seen) = private_registry().await;
+        let login = crate::auth::Login::parse(r#"{"username":"octo","password":"p4ss"}"#).unwrap();
+        let registry = Registry::source(&image, Some("hf_secret".into()), login).unwrap();
+        assert_eq!(&registry.manifest("v1").await.unwrap().unwrap().bytes[..], b"{}");
+        assert_eq!(*seen.lock().unwrap(), ["Basic b2N0bzpwNHNz", "Bearer octo"]);
+
+        let registry = Registry::source(&image, Some("hf_secret".into()), None).unwrap();
+        let err = registry.manifest("v1").await.err().unwrap().to_string();
+        let name = format!("{}/acme/app", image.registry);
+        let hint = format!("if it is private, log in with `docker login {}`", image.registry);
+        assert_eq!(err, format!("cannot read {name}: authentication required; {hint}"));
+        assert!(!seen.lock().unwrap().iter().any(|a| a.starts_with("Basic aGY")), "the HF token was sent");
+
+        let eve = crate::auth::Login::parse(r#"{"username":"eve","password":"x"}"#).unwrap();
+        let err = Registry::source(&image, None, eve).unwrap().manifest("v1").await.err().unwrap().to_string();
+        let login = format!("Docker's login, from `docker login {}`", image.registry);
+        assert_eq!(err, format!("cannot read {name} as eve ({login}): authentication required"));
+
+        let cr = Registry::source(&ImageRef::parse("cr.hf.co/acme/app").unwrap(), None, None).unwrap();
+        assert!(cr.tokens.docker_login().is_none());
     }
 
     #[tokio::test]

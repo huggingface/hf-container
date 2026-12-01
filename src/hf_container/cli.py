@@ -14,7 +14,7 @@ import click
 from . import docker
 from .docker import Builder, Daemon
 from .helper import LAYOUT, Failed, Helper, Layout
-from .reference import ImageRef
+from .reference import ImageRef, gets_hf_token, source_registry
 
 BUILD_FLAGS = ("--push", "--load", "--output", "-o")
 """`docker buildx build` flags that `hf container build` sets."""
@@ -142,15 +142,17 @@ def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> 
     """Copy an image from any registry to IMAGE, every platform, without pulling it into Docker.
 
     SOURCE is named as for `docker pull` (e.g. `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app`): a public
-    image, or one the Hugging Face token reaches. IMAGE without a tag takes SOURCE's (`latest` when
-    SOURCE is by digest).
+    image, a private one read with the login `docker login` saved for its registry, or one on cr.hf.co.
+    IMAGE without a tag takes SOURCE's (`latest` when SOURCE is by digest).
     """
     ref = ImageRef.parse(image)
     if ref.digest:
         raise click.ClickException(f"{image}: copy pushes to a tag, not a digest")
     op = ["copy", *(["--preserve-digests"] if preserve_digests else []), "--", source, str(ref)]
+    registry = source_registry(source)
+    login = {} if gets_hf_token(registry) else docker.login(registry)
     # Nothing to read from or write to Docker's store: no containerd socket, any image store.
-    click.echo(Helper(None).run(op, hf_token(token))["digest"])
+    click.echo(Helper(None).run(op, hf_token(token), lines=(json.dumps(login),))["digest"])
 
 
 @cli.command()

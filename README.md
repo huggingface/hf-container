@@ -54,10 +54,17 @@ registry to cr.hf.co, every platform of it. The helper streams each layer from t
 into Xet, not through Docker's image store, and converts layers to tar as `push` does
 (`--preserve-digests` keeps the source's digests). A layer whose download breaks off, or stalls for a
 minute, starts over from its first byte, up to four times in all. SOURCE is named as for `docker pull` (`busybox`,
-`vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app@sha256:…`); IMAGE without a tag takes SOURCE's. The
-source must be public, or on cr.hf.co: private images on other registries are not supported, and
-`HF_CONTAINER_TOKEN_REGISTRIES` is only for registries that authenticate with the Hugging Face token.
-`copy` doesn't use Docker's image store, so it works with the classic one too.
+`vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app@sha256:…`); IMAGE without a tag takes SOURCE's.
+
+A private source is read with the login `docker login` saved for its registry: from Docker's
+credential helper (`credHelpers`, `credsStore`) or `auths` in `~/.docker/config.json`, as the
+`docker` CLI finds it. The CLI hands it to the helper on its stdin, never on a command line or in
+the environment. It goes only to that registry and the token endpoint the registry names, over https
+(plain http only for a registry that is itself http), never to cr.hf.co or Hugging Face, and never
+across a redirect. Without a login, the source is read anonymously; if the registry refuses, log in
+with `docker login <registry>` (`docker login` for Docker Hub). cr.hf.co and the registries in
+`HF_CONTAINER_TOKEN_REGISTRIES` get the Hugging Face token instead. `copy` doesn't use Docker's image
+store, so it works with the classic one too.
 
 ## How it runs
 

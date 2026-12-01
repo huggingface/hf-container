@@ -28,7 +28,8 @@ elif args[:2] == ["buildx", "inspect"]:
 elif args[:2] == ["image", "inspect"]:
     sys.exit(1)
 elif args[:1] == ["run"] and "helper:test" in args:
-    record(token=sys.stdin.readline().rstrip("\\n"))
+    token = sys.stdin.readline().rstrip("\\n")
+    record(token=token, **({{"login": json.loads(sys.stdin.readline())}} if "copy" in args else {{}}))
     if code := int(os.environ.get("FAKE_HELPER_EXIT", "0")):
         print("error: boom", file=sys.stderr)
         sys.exit(code)
@@ -132,6 +133,30 @@ def test_copy(hfi):
     assert op(helper) == ["copy", "--", "vllm/vllm-openai:v0.11.0", "cr.hf.co/a/b"]
     _, (helper,) = hfi("copy", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1", "--preserve-digests")
     assert op(helper) == ["copy", "--preserve-digests", "--", "ghcr.io/org/team/app@" + DIGEST, "cr.hf.co/a/b:v1"]
+
+
+def test_copy_hands_the_docker_login_over_stdin(hfi, tmp_path: Path):
+    user = tmp_path / "docker-config"
+    user.mkdir()
+    auths = {"https://index.docker.io/v1/": {"auth": base64.b64encode(b"hub:s3cr3t").decode()}}
+    auths["ghcr.io"] = {"username": "octo", "password": "ghp_s3cr3t"}
+    auths["cr.hf.co"] = {"username": "hf", "password": "hf_s3cr3t"}
+    (user / "config.json").write_text(json.dumps({"auths": auths}))
+    copies = {
+        "acme/private:v1": {"username": "hub", "password": "s3cr3t"},
+        "ghcr.io/org/app": {"username": "octo", "password": "ghp_s3cr3t"},
+        "quay.io/org/app": {},
+        "cr.hf.co/org/app": {},
+    }
+    for source, sent in copies.items():
+        done, (helper,) = hfi("copy", source, "cr.hf.co/a/b", DOCKER_CONFIG=str(user))
+        assert done.returncode == 0, done.stderr
+        assert (helper["token"], helper["login"]) == ("hf_test", sent), source
+        assert not any("s3cr3t" in a for a in helper["args"])
+    _, (helper,) = hfi(
+        "copy", "ghcr.io/org/app", "cr.hf.co/a/b", DOCKER_CONFIG=str(user), HF_CONTAINER_TOKEN_REGISTRIES="ghcr.io"
+    )
+    assert helper["login"] == {}
 
 
 def test_copy_needs_no_containerd(hfi):

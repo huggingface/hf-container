@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import itertools
 import json
 import os
@@ -141,6 +142,78 @@ def user_config() -> tuple[Path, dict]:
     except (OSError, ValueError):
         config = {}
     return user, config if isinstance(config, dict) else {}
+
+
+HUB_SERVER = "https://index.docker.io/v1/"
+"""The name Docker saves Docker Hub's login under."""
+HELPER_TIMEOUT = 60
+SAVED = ("username", "password", "auth", "identitytoken")
+"""The fields of an `auths` entry that make a login."""
+
+
+def login(registry: str) -> dict[str, str]:
+    """What `docker login` saved for `registry` (a host, `docker.io` for Docker Hub), read as the
+    `docker` CLI does: from its credential helper (`credHelpers`, else `credsStore`), else `auths`.
+    `username` and `password`, or `identitytoken`; empty when there is none."""
+    _, config = user_config()
+    server = HUB_SERVER if registry == "docker.io" else registry
+    helpers = config.get("credHelpers")
+    helper = helpers.get(server) if isinstance(helpers, dict) else None
+    if helper is None:
+        helper = config.get("credsStore")
+    if isinstance(helper, str) and helper:
+        return stored_login(helper, server)
+    return saved_login(config.get("auths"), server)
+
+
+def saved_login(auths: object, server: str) -> dict[str, str]:
+    """`server`'s entry in a config's `auths`: under its name, else under a URL of that host."""
+    if not isinstance(auths, dict):
+        return {}
+    entry = auths.get(server)
+    if entry is None:
+        entry = next((v for k, v in auths.items() if hostname(k) == server), None)
+    if not isinstance(entry, dict):
+        return {}
+    username, password, auth, token = (v if isinstance(v := entry.get(k), str) else "" for k in SAVED)
+    if token:
+        return {"identitytoken": token}
+    if auth:
+        try:
+            username, _, password = base64.b64decode(auth, validate=True).decode().partition(":")
+        except ValueError as e:
+            raise click.ClickException(f"invalid `auth` for {server} in Docker's config.json") from e
+    return {"username": username, "password": password} if username else {}
+
+
+def stored_login(helper: str, server: str) -> dict[str, str]:
+    """`server`'s login in `docker-credential-<helper>`; empty, with a warning, when it fails."""
+    program = f"docker-credential-{helper}"
+    try:
+        done = subprocess.run([program, "get"], input=server, capture_output=True, text=True, timeout=HELPER_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        click.echo(f"warning: {program} failed ({e.__class__.__name__}); reading {server} without a login", err=True)
+        return {}
+    if done.returncode != 0:
+        why = (done.stdout.strip() or done.stderr.strip()).splitlines()[:1]
+        if not why or "credentials not found" not in why[0]:
+            reason = why[0][:200] if why else f"exit code {done.returncode}"
+            click.echo(f"warning: {program} failed ({reason}); reading {server} without a login", err=True)
+        return {}
+    try:
+        found = json.loads(done.stdout)
+        username, secret = found.get("Username") or "", found.get("Secret") or ""
+    except (ValueError, AttributeError):
+        click.echo(f"warning: unexpected {program} output; reading {server} without a login", err=True)
+        return {}
+    if username == "<token>":
+        return {"identitytoken": secret} if secret else {}
+    return {"username": username, "password": secret} if username else {}
+
+
+def hostname(server: str) -> str:
+    """The host of a config key: `https://ghcr.io/v2/` and `ghcr.io` are both `ghcr.io`."""
+    return server.removeprefix("http://").removeprefix("https://").split("/")[0]
 
 
 @contextmanager

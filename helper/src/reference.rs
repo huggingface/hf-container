@@ -88,6 +88,14 @@ impl ImageRef {
         self.listed("HF_CONTAINER_TOKEN_REGISTRIES")
     }
 
+    /// The `docker login` that saves credentials for this registry.
+    pub fn docker_login(&self) -> String {
+        match self.registry.as_str() {
+            DOCKER_HUB => "docker login".into(),
+            r => format!("docker login {r}"),
+        }
+    }
+
     /// In the registries the environment variable `var` lists.
     fn listed(&self, var: &str) -> bool {
         std::env::var(var).is_ok_and(|v| self.listed_in(&v))

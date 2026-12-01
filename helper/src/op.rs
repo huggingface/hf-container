@@ -1,7 +1,7 @@
 //! What the helper runs for the `hf container` CLI, next to the Docker daemon (in its VM on macOS, in
 //! rootlesskit's namespace for rootless Docker), where containerd's socket and BuildKit's network
-//! are local. The HF token is the first line of stdin; the next line, or EOF, stops it. Results are
-//! JSON lines on stdout.
+//! are local. The HF token is the first line of stdin; for `copy`, the second is the source registry's
+//! Docker login (JSON, `{}` for none). The next line, or EOF, stops it. Results are JSON lines on stdout.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use anyhow::{Context, anyhow, bail};
 use clap::Subcommand;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 
+use crate::auth::Login;
 use crate::containerd::Store;
 use crate::gateway::Gateway;
 use crate::oci::Platform;
@@ -94,10 +95,11 @@ impl Op {
                 Self::push_until_stopped(opts, host).await?;
             }
             Op::Copy { source, image, preserve_digests } => {
+                let login = host.login().await?;
                 let source = ImageRef::parse_source(&source)?;
                 let image = Self::copy_target(&source, &image)?;
                 Self::push_until_stopped(
-                    PushOpts { image, token, from: Origin::Registry(source), preserve_digests },
+                    PushOpts { image, token, from: Origin::Registry(source, login), preserve_digests },
                     host,
                 )
                 .await?;
@@ -215,6 +217,11 @@ impl HostLink {
     async fn token(&mut self) -> anyhow::Result<Option<String>> {
         let line = self.lines.next_line().await?.context("no token line on stdin")?;
         Ok(Some(line.trim().to_string()).filter(|t| !t.is_empty()))
+    }
+
+    /// `copy`'s second line: the source registry's Docker login.
+    async fn login(&mut self) -> anyhow::Result<Option<Login>> {
+        Login::parse(&self.lines.next_line().await?.context("no login line on stdin")?)
     }
 
     /// Resolves when the host asks to stop (a line, or EOF).
