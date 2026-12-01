@@ -87,12 +87,16 @@ impl Op {
                     None => Origin::Store { store: Self::store(store)?, name: from },
                 };
                 let opts = PushOpts { image: ImageRef::parse(&image)?, token, from, preserve_digests };
-                Self::push(opts, host).await?;
+                Self::push_until_stopped(opts, host).await?;
             }
             Op::Copy { source, image, preserve_digests } => {
                 let source = ImageRef::parse_source(&source)?;
                 let image = Self::copy_target(&source, &image)?;
-                Self::push(PushOpts { image, token, from: Origin::Registry(source), preserve_digests }, host).await?;
+                Self::push_until_stopped(
+                    PushOpts { image, token, from: Origin::Registry(source), preserve_digests },
+                    host,
+                )
+                .await?;
             }
             Op::Serve { image } => {
                 let registry = Registry::new(&ImageRef::parse(&image)?, token, true)?;
@@ -137,7 +141,7 @@ impl Op {
     }
 
     /// Pushes until done, or until the host asks to stop; prints the digest.
-    async fn push(opts: PushOpts, host: HostLink) -> anyhow::Result<()> {
+    async fn push_until_stopped(opts: PushOpts, host: HostLink) -> anyhow::Result<()> {
         let digest = tokio::select! {
             digest = push(&opts) => digest?,
             () = host.stopped() => bail!("stopped"),
