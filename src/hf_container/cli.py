@@ -141,9 +141,10 @@ def push(token: str | None, image: str, source: str | None, preserve_digests: bo
 def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> None:
     """Copy an image from any registry to IMAGE, every platform, without pulling it into Docker.
 
-    SOURCE is named as for `docker pull` (e.g. `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app`): a public
-    image, a private one read with the login `docker login` saved for its registry, or one on cr.hf.co.
-    IMAGE without a tag takes SOURCE's (`latest` when SOURCE is by digest).
+    SOURCE is named as for `docker pull` (e.g. `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app`). A private
+    SOURCE needs `docker login <registry>` first: copy reads it with the login Docker saved (on cr.hf.co,
+    with the Hugging Face token). IMAGE without a tag takes SOURCE's (`latest` when SOURCE is by digest).
+    Layers are converted to tar as `push` does; --preserve-digests keeps the source's digests.
     """
     ref = ImageRef.parse(image)
     if ref.digest:
