@@ -210,13 +210,21 @@ impl Index {
     /// The image manifest for `want`, else for the best platform it also runs; attestation
     /// manifests are skipped.
     pub fn select(&self, want: &Platform) -> Option<&Descriptor> {
-        let images: Vec<(Platform, &Descriptor)> = self
-            .manifests
+        let images: Vec<_> = self.images().collect();
+        want.normalize().compatible().iter().find_map(|p| images.iter().find(|(q, _)| q == p).map(|(_, d)| *d))
+    }
+
+    /// The platforms of its image manifests, e.g. `linux/amd64, linux/arm64`.
+    pub fn platforms(&self) -> String {
+        self.images().map(|(p, _)| p.to_string()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Its image manifests with their normalized platforms, attestations left out.
+    fn images(&self) -> impl Iterator<Item = (Platform, &Descriptor)> {
+        self.manifests
             .iter()
             .filter(|d| !d.annotations.as_ref().is_some_and(|a| a.contains_key("vnd.docker.reference.type")))
             .filter_map(|d| Some((d.platform.as_ref()?.normalize(), d)))
-            .collect();
-        want.normalize().compatible().iter().find_map(|p| images.iter().find(|(q, _)| q == p).map(|(_, d)| *d))
     }
 }
 
@@ -341,6 +349,7 @@ mod tests {
         .unwrap();
         assert_eq!(idx.select(&Platform::parse("linux/arm64").unwrap()).unwrap().digest, arm);
         assert!(idx.select(&Platform::parse("linux/amd64").unwrap()).is_none());
+        assert_eq!(idx.platforms(), "linux/arm64");
     }
 
     /// An index with one image per `(name, os/arch[/variant])`, named in its annotations.

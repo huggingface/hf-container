@@ -3,18 +3,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use bytes::Bytes;
 use reqwest::{Method, RequestBuilder, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::Tokens;
+use crate::auth::{HF_REGISTRY, Tokens};
 use crate::oci::{MANIFEST_ACCEPT, sha256};
 use crate::reference::ImageRef;
 
 const USER_AGENT: &str = concat!("hf-image/", env!("CARGO_PKG_VERSION"));
 /// The largest manifest read, as containerd's.
 pub const MAX_MANIFEST: u64 = 4 << 20;
+/// Where a repository on cr.hf.co is created.
+const NEW_REPOSITORY: &str = "https://huggingface.co/new-container";
 
 #[derive(Debug, Clone)]
 pub struct BlobInfo {
@@ -106,6 +108,10 @@ pub struct Registry {
     download: reqwest::Client,
     base: String,
     pub repo: String,
+    /// `<registry>/<repo>`, for messages.
+    name: String,
+    /// The token is asked for push access.
+    write: bool,
     scope: String,
     tokens: Tokens,
     /// CAS tokens by write access.
@@ -126,8 +132,54 @@ impl Registry {
             scope: format!("repository:{}:{actions}", r.repo),
             cas_tokens: Default::default(),
             repo: r.repo.clone(),
+            name: format!("{}/{}", r.registry, r.repo),
+            write: push,
             base,
         }))
+    }
+
+    /// `resp` when it succeeded; a 401 that a fresh token didn't fix is [`Self::denied`].
+    async fn checked(&self, resp: Response, what: &str) -> anyhow::Result<Response> {
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(self.denied(&resp.text().await.unwrap_or_default()));
+        }
+        check(resp, what).await
+    }
+
+    /// A refused request, explained: on cr.hf.co, what the Hugging Face token lacks; elsewhere, the
+    /// registry's message.
+    fn denied(&self, body: &str) -> anyhow::Error {
+        let name = &self.name;
+        if self.base != HF_REGISTRY {
+            let message = oci_error(body).map(|(_, m)| m).filter(|m| !m.is_empty());
+            let verb = if self.write { "write to" } else { "read" };
+            return anyhow!("cannot {verb} {name}: {}", message.as_deref().unwrap_or("access denied"));
+        }
+        let namespace = self.repo.split('/').next().unwrap_or_default();
+        match (self.write, self.tokens.has_hf_token()) {
+            (true, true) => anyhow!(
+                "cannot write to {name}: the Hugging Face token has no write access to it; check that `{namespace}` \
+                 is you or one of your organizations (`hf auth whoami`) and that the token can write"
+            ),
+            (true, false) => {
+                anyhow!("cannot write to {name} without a Hugging Face token: run `hf auth login` or set HF_TOKEN")
+            }
+            (false, true) => {
+                anyhow!("cannot read {name}: it does not exist, or the Hugging Face token has no access to it")
+            }
+            (false, false) => anyhow!(
+                "cannot read {name}: it does not exist, or it is private (log in with `hf auth login` or set HF_TOKEN)"
+            ),
+        }
+    }
+
+    /// A repository the registry says does not exist: cr.hf.co's are created on the Hub.
+    fn missing(&self, message: String) -> anyhow::Error {
+        match self.base == HF_REGISTRY {
+            true => anyhow!("{} does not exist: create it at {NEW_REPOSITORY}", self.name),
+            false if message.is_empty() => anyhow!("repository {} does not exist", self.repo),
+            false => anyhow!("{message}"),
+        }
     }
 
     /// The client for registry and token requests: it follows no redirect, so no credential does.
@@ -186,7 +238,7 @@ impl Registry {
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let mut resp = check(resp, "manifest fetch").await?;
+        let mut resp = self.checked(resp, "manifest fetch").await?;
         let media_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
@@ -218,7 +270,7 @@ impl Registry {
     pub async fn put_manifest(&self, reference: &str, bytes: &Bytes, media_type: &str) -> anyhow::Result<String> {
         let url = self.url(&format!("/manifests/{reference}"));
         let resp = self.send(|c| c.put(&url).header(header::CONTENT_TYPE, media_type).body(bytes.clone())).await?;
-        check(resp, "manifest push").await?;
+        self.checked(resp, "manifest push").await?;
         Ok(sha256(bytes))
     }
 
@@ -227,15 +279,18 @@ impl Registry {
     pub async fn delete(&self, reference: &str) -> anyhow::Result<()> {
         let url = self.url(&format!("/manifests/{reference}"));
         let resp = self.send(|c| c.delete(&url)).await?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            return Err(self.denied(&resp.text().await.unwrap_or_default()));
+        }
         if resp.status().is_client_error() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(match Refused::parse(&body) {
                 Some(refused) => refused.into(),
-                None => anyhow::anyhow!("delete: {status}: {}", printable(body.trim())),
+                None => anyhow!("delete: {status}: {}", printable(body.trim())),
             });
         }
-        check(resp, "delete").await?;
+        self.checked(resp, "delete").await?;
         Ok(())
     }
 
@@ -246,7 +301,7 @@ impl Registry {
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let resp = check(resp, "blob lookup").await?;
+        let resp = self.checked(resp, "blob lookup").await?;
         let h = resp.headers();
         let size = h.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
         let xet_hash = h.get("x-xet-hash").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -258,7 +313,7 @@ impl Registry {
         let url = self.url(&format!("/blobs/{digest}"));
         let resp = retried("blob download", ATTEMPTS, || self.send(|c| c.get(&url))).await?;
         if !resp.status().is_redirection() {
-            return check(resp, "blob download").await;
+            return self.checked(resp, "blob download").await;
         }
         let to = redirect(&url, &resp)?;
         let signed = || async { Ok(self.download.get(to.clone()).send().await?) };
@@ -289,14 +344,11 @@ impl Registry {
             if let Some((code, message)) = oci_error(&body)
                 && code == "NAME_UNKNOWN"
             {
-                if message.is_empty() {
-                    bail!("repository {} does not exist", self.repo);
-                }
-                bail!("{message}");
+                return Err(self.missing(message));
             }
             bail!("this registry does not support Xet transfers");
         }
-        let t: CasToken = check(resp, "Xet token").await?.json().await?;
+        let t: CasToken = self.checked(resp, "Xet token").await?.json().await?;
         self.cas_tokens.lock().await.insert(write, t.clone());
         Ok(t)
     }
@@ -308,7 +360,7 @@ impl Registry {
             let url = self.url("/_hf/blobs");
             let body = serde_json::json!({ "blobs": chunk });
             let resp = self.send(|c| c.post(&url).json(&body)).await?;
-            let v: serde_json::Value = check(resp, "blob registration").await?.json().await?;
+            let v: serde_json::Value = self.checked(resp, "blob registration").await?.json().await?;
             let items = v["blobs"].as_array().context("invalid registration response")?;
             created.extend(items.iter().map(|b| b["created"].as_bool().unwrap_or(false)));
         }
@@ -320,7 +372,7 @@ impl Registry {
         let url = self.url(&format!("/blobs/{digest}"));
         let resp = self.send(|c| c.get(&url)).await?;
         if !resp.status().is_redirection() {
-            check(resp, "blob download").await?;
+            self.checked(resp, "blob download").await?;
             bail!("blob {digest}: expected a redirect");
         }
         Ok(redirect(&url, &resp)?.to_string())
@@ -477,6 +529,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cr_hf_co_errors_say_what_to_do() {
+        let registry = |token: Option<&str>, push: bool| {
+            Registry::new(&ImageRef::parse("cr.hf.co/acme/app").unwrap(), token.map(Into::into), push).unwrap()
+        };
+        let denied = |token, push| registry(token, push).denied("").to_string();
+        assert_eq!(
+            denied(Some("hf_x"), true),
+            "cannot write to cr.hf.co/acme/app: the Hugging Face token has no write access to it; check that \
+             `acme` is you or one of your organizations (`hf auth whoami`) and that the token can write"
+        );
+        assert_eq!(
+            denied(None, true),
+            "cannot write to cr.hf.co/acme/app without a Hugging Face token: run `hf auth login` or set HF_TOKEN"
+        );
+        assert_eq!(
+            denied(Some("hf_x"), false),
+            "cannot read cr.hf.co/acme/app: it does not exist, or the Hugging Face token has no access to it"
+        );
+        assert!(denied(None, false).ends_with("it is private (log in with `hf auth login` or set HF_TOKEN)"));
+        assert_eq!(
+            registry(Some("hf_x"), true).missing("container repository acme/app does not exist".into()).to_string(),
+            "cr.hf.co/acme/app does not exist: create it at https://huggingface.co/new-container"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_denied_request_names_the_repository() {
+        let body = r#"{"errors":[{"code":"DENIED","message":"requested access to the resource is denied"}]}"#;
+        let registry = registry(StatusCode::UNAUTHORIZED, body).await;
+        let err = registry.xet_token(true).await.unwrap_err().to_string();
+        assert_eq!(err, format!("cannot write to {}: requested access to the resource is denied", registry.name));
+        let err = deleting(StatusCode::UNAUTHORIZED, body).await.to_string();
+        assert!(
+            err.starts_with("cannot write to 127.0.0.1:")
+                && err.ends_with("/acme/app: requested access to the resource is denied"),
+            "{err}"
+        );
+    }
+
     #[tokio::test]
     async fn a_registry_without_xet_says_so() {
         let err = registry(StatusCode::NOT_FOUND, "404 page not found").await.xet_token(true).await.unwrap_err();
@@ -594,7 +686,7 @@ mod tests {
         assert_eq!((&m.bytes[..], m.digest), (&b"{}"[..], sha256(b"{}")));
         // One hop, without the token: the second lands on the registry, which wants one.
         let err = registry.manifest("v2").await.err().unwrap().to_string();
-        assert!(err.starts_with("manifest fetch: 401"), "{err}");
+        assert!(err.starts_with("cannot write to") && err.ends_with(": access denied"), "a 401: {err}");
         let err = registry.manifest("v3").await.err().unwrap().to_string();
         assert_eq!(err, "manifest fetch: redirected from http to https");
         let err = registry.manifest("v4").await.err().unwrap();
