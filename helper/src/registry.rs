@@ -166,7 +166,7 @@ impl Registry {
         let url = self.url(&format!("/manifests/{reference}"));
         let mut resp = self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT)).await?;
         if resp.status().is_redirection() {
-            let to = redirect(&url, &resp)?;
+            let to = redirect(&url, &resp).context("manifest fetch: a redirect without a Location")?;
             if to.scheme() != reqwest::Url::parse(&url)?.scheme() {
                 bail!("manifest fetch: redirected from {} to {}", reqwest::Url::parse(&url)?.scheme(), to.scheme());
             }
@@ -456,6 +456,31 @@ mod tests {
         assert!(texts.iter().all(|t| t.contains("pulled OK") && !control(t)), "{texts:?}");
     }
 
+    /// A client of `app`, served on loopback as a registry that asks for a token (`secret`, from its
+    /// own `/token`) on every `/v2/<repo>` route.
+    async fn serve_with_token(app: Router) -> Arc<Registry> {
+        use axum::http::HeaderMap;
+        use axum::middleware::{self, Next};
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let challenge = format!(r#"Bearer realm="http://{addr}/token",service="registry""#);
+        let guard = move |headers: HeaderMap, req: axum::extract::Request, next: Next| {
+            let challenge = challenge.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let authorized = headers.get(header::AUTHORIZATION).is_some_and(|v| v == "Bearer secret");
+                if path.starts_with("/v2/") && !authorized {
+                    return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]).into_response();
+                }
+                next.run(req).await
+            }
+        };
+        let app = app.layer(middleware::from_fn(guard)).route("/token", get(|| async { r#"{"token":"secret"}"# }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Registry::new(&ImageRef::parse(&format!("{addr}/acme/app")).unwrap(), None, true).unwrap()
+    }
+
     #[tokio::test]
     async fn a_manifest_redirect_is_followed_once_without_credentials() {
         use axum::http::HeaderMap;
@@ -463,6 +488,7 @@ mod tests {
         let to = |location: &'static str| {
             get(move || async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, location)]) })
         };
+        // The registry's token must not reach the storage it redirects to.
         let storage = get(|headers: HeaderMap| async move {
             let accept = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) == Some(MANIFEST_ACCEPT);
             match accept && !headers.contains_key(header::AUTHORIZATION) {
@@ -470,26 +496,39 @@ mod tests {
                 false => StatusCode::BAD_REQUEST.into_response(),
             }
         });
-        let registry = serve(
+        let registry = serve_with_token(
             Router::new()
+                .route("/v2/", get(|| async { StatusCode::OK }))
                 .route("/v2/{ns}/{name}/manifests/v1", to("/storage/v1"))
                 .route("/v2/{ns}/{name}/manifests/v2", to("/v2/acme/app/manifests/v1"))
                 .route("/v2/{ns}/{name}/manifests/v3", to("https://registry.example/v1"))
+                .route("/v2/{ns}/{name}/manifests/v4", get(|| async { StatusCode::TEMPORARY_REDIRECT }))
                 .route("/storage/v1", storage),
         )
         .await;
         let m = registry.manifest("v1").await.unwrap().unwrap();
         assert_eq!((&m.bytes[..], m.digest), (&b"{}"[..], sha256(b"{}")));
+        // One hop, without the token: the second lands on the registry, which wants one.
         let err = registry.manifest("v2").await.err().unwrap().to_string();
-        assert!(err.starts_with("manifest fetch: 307"), "one redirect only: {err}");
+        assert!(err.starts_with("manifest fetch: 401"), "{err}");
         let err = registry.manifest("v3").await.err().unwrap().to_string();
         assert_eq!(err, "manifest fetch: redirected from http to https");
+        let err = registry.manifest("v4").await.err().unwrap();
+        assert_eq!(format!("{err:#}"), "manifest fetch: a redirect without a Location: redirect");
     }
 
     #[tokio::test]
     async fn a_manifest_over_the_limit_is_refused() {
+        let route = "/v2/{ns}/{name}/manifests/{reference}";
         let big = || async { vec![b' '; MAX_MANIFEST as usize + 1] };
-        let registry = serve(Router::new().route("/v2/{ns}/{name}/manifests/{reference}", get(big))).await;
+        let err = serve(Router::new().route(route, get(big))).await.manifest("v1").await.err().unwrap().to_string();
+        assert_eq!(err, format!("manifest v1 is over {MAX_MANIFEST} bytes"));
+        // Chunked, with no Content-Length: refused as it streams.
+        let chunked = || async {
+            let chunks = (0..=MAX_MANIFEST >> 20).map(|_| Ok::<_, std::io::Error>(vec![b' '; 1 << 20]));
+            axum::body::Body::from_stream(futures::stream::iter(chunks))
+        };
+        let registry = serve(Router::new().route(route, get(chunked))).await;
         let err = registry.manifest("v1").await.err().unwrap().to_string();
         assert_eq!(err, format!("manifest v1 is over {MAX_MANIFEST} bytes"));
     }

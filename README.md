@@ -55,8 +55,8 @@ source must be public, or on cr.hf.co: private images on other registries are no
 ## How it runs
 
 `hf image` is a small Python CLI that drives `docker`. The work runs in a helper container next to
-the Docker daemon: [`hf-image-helper`](helper) (Rust), with containerd's socket and a named volume
-for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
+the Docker daemon: [`hf-image-helper`](helper) (Rust), with containerd's socket (except for `copy`)
+and a named volume for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
 The same path covers rootful and rootless Docker on Linux, and Docker in a macOS VM (tested with
 Docker Desktop and Lima).
 

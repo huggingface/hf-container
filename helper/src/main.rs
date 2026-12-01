@@ -11,7 +11,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser)]
 #[command(name = "hf-image-helper", version)]
 struct Cli {
-    /// containerd's socket, for ops on the daemon's image store (OCI layout ops run without it).
+    /// containerd's socket, for ops on the daemon's image store (OCI layout ops and `copy` run
+    /// without it).
     #[arg(long, requires_all = ["namespace", "snapshotter"])]
     containerd: Option<String>,
     #[arg(long, requires = "containerd")]

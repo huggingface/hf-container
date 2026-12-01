@@ -111,7 +111,9 @@ impl Source for Layout {
         if !tokio::fs::try_exists(self.path(digest)).await? {
             return Ok(None);
         }
-        checked(digest, tokio::fs::read(self.path(digest)).await?.into()).map(Some)
+        let path = self.path(digest);
+        let bytes = tokio::fs::read(&path).await.with_context(|| format!("manifest {digest} at {}", path.display()))?;
+        checked(digest, bytes.into()).map(Some)
     }
     async fn read(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         let f = tokio::fs::File::open(self.path(digest)).await.with_context(|| format!("blob {digest} is missing"))?;
@@ -157,22 +159,20 @@ impl Source for Remote {
     }
     async fn read(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         let resp = self.registry.download(digest).await?;
-        if resp.content_length().is_some_and(|n| n > size) {
-            bail!("blob {digest} is over its {size} bytes");
+        if let Some(n) = resp.content_length().filter(|n| *n > size) {
+            bail!("blob {digest} is {n} bytes by its Content-Length, over its {size}");
         }
         Ok(verified(digest, size, resp.bytes_stream().map_err(anyhow::Error::from)).boxed())
     }
 }
 
-/// A remote manifest's media type: the document's own `mediaType`, else the response's when it is
-/// a manifest type, else the document's shape.
+/// A remote manifest's media type: the first manifest type of the document's own `mediaType` and
+/// the response's, else the document's shape.
 fn document_type(header: &str, bytes: &[u8]) -> String {
     let v: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
-    if let Some(t) = v["mediaType"].as_str() {
+    let own = v["mediaType"].as_str().unwrap_or_default();
+    if let Some(t) = [own, header].into_iter().find(|t| oci::MANIFEST_ACCEPT.split(", ").any(|m| m == *t)) {
         return t.to_string();
-    }
-    if oci::MANIFEST_ACCEPT.split(", ").any(|t| t == header) {
-        return header.to_string();
     }
     if v.get("manifests").is_some() { oci::OCI_INDEX.into() } else { oci::OCI_MANIFEST.into() }
 }
@@ -364,12 +364,13 @@ impl Ctx<'_> {
             return Ok(Plan { children: vec![], top_type, top });
         }
         let index: Index = serde_json::from_slice(&top)?;
-        if let Some(d) = index.manifests.iter().find(|d| is_index(&d.media_type)) {
-            bail!("manifest {} is an index: nested indexes are not supported", d.digest);
-        }
         let mut children = Vec::new();
+        // Every child is read before anything is uploaded: a nested index fails first.
         for (i, d) in index.manifests.iter().enumerate() {
             if let Some(bytes) = self.source.manifest(&d.digest).await? {
+                if is_index(&d.media_type) {
+                    bail!("manifest {} is an index: nested indexes are not supported", d.digest);
+                }
                 children.push((i, d.clone(), bytes));
             }
         }
@@ -826,6 +827,13 @@ mod tests {
         use axum::http::{HeaderMap, StatusCode, header};
         use axum::routing::{get, head, post, put};
 
+        // The `memory://` CAS still writes shards under the Xet cache: keep them out of ~/.cache.
+        static CACHE: std::sync::Once = std::sync::Once::new();
+        CACHE.call_once(|| {
+            let dir = std::env::temp_dir().join("hf-image-helper-tests");
+            // SAFETY: set once, before the first Xet context reads it.
+            unsafe { std::env::set_var("HF_XET_CACHE", dir) };
+        });
         let puts = Puts::default();
         let log = puts.clone();
         let token = || async { axum::Json(json!({ "casUrl": "memory://", "accessToken": "t", "exp": 4102444800u64 })) };
@@ -935,6 +943,64 @@ mod tests {
         let (remote, _) = serve(s).await;
         let err = Plan::verbatim(&remote).await.err().unwrap();
         assert_eq!(err.to_string(), format!("manifest {image} has digest {}", sha256(b"{}")));
+    }
+
+    #[tokio::test]
+    async fn a_remote_blob_over_its_size_is_refused_by_its_content_length() {
+        let mut s = Fake::default();
+        s.top = (oci::OCI_MANIFEST.into(), s.add(&b"{}"[..]));
+        let blob = s.add(&b"abcd"[..]);
+        let (remote, _) = serve(s).await;
+        let err = remote.read(&blob, 3).await.err().unwrap();
+        assert_eq!(err.to_string(), format!("blob {blob} is 4 bytes by its Content-Length, over its 3"));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_blob_must_be_its_size() {
+        let digest = sha256(b"abcd");
+        let read = |size| async move {
+            let chunks = [Ok(Bytes::from_static(b"ab")), Ok(Bytes::from_static(b"cd"))];
+            let items: Vec<_> = verified(&sha256(b"abcd"), size, futures::stream::iter(chunks)).collect().await;
+            items.into_iter().map(|i| i.map_err(|e| e.to_string())).collect::<Vec<_>>()
+        };
+        let ab = Ok(Bytes::from_static(b"ab"));
+        assert_eq!(read(4).await, [ab.clone(), Ok(Bytes::from_static(b"cd"))]);
+        assert_eq!(read(3).await, [ab.clone(), Err(format!("blob {digest} is over its 3 bytes"))]);
+        let short = [ab, Ok(Bytes::from_static(b"cd")), Err(format!("blob {digest} is 4 bytes, not 5"))];
+        assert_eq!(read(5).await, short);
+    }
+
+    /// Converts `source` into a loopback destination.
+    async fn convert(source: &dyn Source) -> anyhow::Result<Plan> {
+        let (dst, _) = destination().await;
+        let registry = Registry::new(&dst, None, true)?;
+        let uploader = Xet::new(registry.clone())?.uploader().await?;
+        let (totals, moved) = (Mutex::new(Totals::default()), Bar::default());
+        Ctx { source, registry: &registry, uploader: &uploader, totals: &totals, moved: &moved }.convert().await
+    }
+
+    /// `s`'s index (from [`gzipped`]) with a nested index added after its image; that index's bytes.
+    fn nest(s: &mut Fake) -> Bytes {
+        let mut index: serde_json::Value = serde_json::from_slice(&s.blobs[&s.top.1]).unwrap();
+        let nested = Bytes::from(serde_json::to_vec(&json!({ "schemaVersion": 2, "manifests": [] })).unwrap());
+        let d = desc(oci::OCI_INDEX, &sha256(&nested), nested.len());
+        index["manifests"].as_array_mut().unwrap().push(d);
+        s.top.1 = s.add(serde_json::to_vec(&index).unwrap());
+        nested
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_nested_index_is_refused_before_anything_is_uploaded() {
+        let mut s = Fake::default();
+        gzipped(&mut s);
+        let nested = nest(&mut s);
+        // A local store that lacks it pushes the rest, as before.
+        s.top.0 = oci::OCI_INDEX.into();
+        assert_eq!(convert(&s).await.unwrap().children.len(), 1);
+        let digest = s.add(nested);
+        let (remote, _) = serve(s).await;
+        let err = convert(&remote).await.err().unwrap();
+        assert_eq!(err.to_string(), format!("manifest {digest} is an index: nested indexes are not supported"));
     }
 
     #[tokio::test]
