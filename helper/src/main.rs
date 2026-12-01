@@ -73,7 +73,7 @@ mod tests {
         assert!(
             matches!(cli.op, Op::Pull { if_stale: true, output: None, ref platform, .. } if platform == "linux/arm64")
         );
-        // Set by the CLI in the helper's environment, which older helpers ignore.
+        // Set by the CLI in the helper's environment, which older helpers ignore (see below).
         let pull = Cli::command().find_subcommand("pull").unwrap().clone();
         let asked = pull.get_arguments().find(|a| a.get_id() == "platform_asked").unwrap();
         assert_eq!(asked.get_env(), Some(std::ffi::OsStr::new("HF_IMAGE_PLATFORM_ASKED")));
@@ -109,5 +109,26 @@ mod tests {
         assert!(matches!(cli.op, Op::Untag { ref image } if image == "cr.hf.co/a/b:v1"));
 
         assert!(Cli::try_parse_from(["hf-image-helper", "pull", "x", "--platform", "p", "--owner", "0:0"]).is_err());
+    }
+
+    /// The CLI sends `HF_IMAGE_PLATFORM_ASKED=1`. Clap reads the process environment, and setting it
+    /// here would race the other tests: this test runs itself again in a child process with it set.
+    #[test]
+    fn the_platform_asked_variable_reads_as_the_cli_sends_it() {
+        let name = "tests::the_platform_asked_variable_reads_as_the_cli_sends_it";
+        if let Ok(value) = std::env::var("HF_IMAGE_PLATFORM_ASKED") {
+            let cli = parse(&["pull", "cr.hf.co/a/b:v1", "--platform", "linux/arm64", "--if-stale"]);
+            assert!(matches!(cli.op, Op::Pull { platform_asked, .. } if platform_asked == (value == "1")));
+            return;
+        }
+        for value in ["1", "0"] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--quiet"])
+                .env("HF_IMAGE_PLATFORM_ASKED", value)
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{value}: {}", String::from_utf8_lossy(&child.stdout));
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"), "{value}: the child ran no test");
+        }
     }
 }

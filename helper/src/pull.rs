@@ -90,8 +90,7 @@ enum Verdict {
     Keep,
     /// The registry has another image under its name: pull.
     Stale,
-    /// It lacks the platform, which Docker would pull itself (or fail to), or run another one
-    /// emulated: pull.
+    /// It lacks the platform asked for, which Docker would pull itself, or fail to: pull.
     Lacks,
 }
 
