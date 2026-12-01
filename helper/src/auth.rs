@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 /// The registry that gets the HF token without being listed in `HF_IMAGE_TOKEN_REGISTRIES`.
-const HF_REGISTRY: &str = "https://cr.hf.co";
+pub(crate) const HF_REGISTRY: &str = "https://cr.hf.co";
 /// The only realm `HF_REGISTRY` gets the HF token sent to.
 const HF_REALM: &str = "https://huggingface.co/api/registry/token";
 
@@ -49,6 +49,10 @@ impl Tokens {
         (!https && !self.base.starts_with("http://")).then(|| format!("{realm} is not https"))
     }
 
+    pub fn has_hf_token(&self) -> bool {
+        self.hf_token.is_some()
+    }
+
     pub async fn invalidate(&self, scope: &str) {
         self.cache.lock().await.remove(scope);
     }
@@ -73,6 +77,9 @@ impl Tokens {
         if resp.status() == StatusCode::UNAUTHORIZED {
             if let Some(why) = withheld {
                 bail!("the registry needs a token; the Hugging Face token was not sent: {why}");
+            }
+            if self.hf_token.is_none() {
+                bail!("the registry needs a Hugging Face token: run `hf auth login` or set HF_TOKEN");
             }
             bail!("the Hugging Face token was refused (run `hf auth login` or set HF_TOKEN)");
         }
@@ -225,11 +232,25 @@ mod tests {
 
     /// One token request, with the registry's own client, to a loopback registry naming `realm`.
     async fn token_request(realm: &str, listed: bool) -> anyhow::Result<Option<String>> {
+        token_request_with(realm, Some("hf_secret"), listed).await
+    }
+
+    async fn token_request_with(realm: &str, hf_token: Option<&str>, listed: bool) -> anyhow::Result<Option<String>> {
         let challenge = format!(r#"Bearer realm="{realm}/token",service="registry""#);
         let probe = move || async move { (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, challenge)]) };
         let registry = listen(Router::new().route("/v2/", get(probe))).await;
-        let tokens = Tokens::new(Registry::api_client().unwrap(), registry, Some("hf_secret".into()), listed);
+        let tokens = Tokens::new(Registry::api_client().unwrap(), registry, hf_token.map(Into::into), listed);
         tokens.token("repository:a/b:pull").await
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_token_asks_to_log_in() {
+        let (realm, seen) = endpoint(StatusCode::UNAUTHORIZED, None).await;
+        assert_eq!(
+            token_request_with(&realm, None, true).await.unwrap_err().to_string(),
+            "the registry needs a Hugging Face token: run `hf auth login` or set HF_TOKEN"
+        );
+        assert_eq!(*seen.lock().unwrap(), [None]);
     }
 
     #[tokio::test]

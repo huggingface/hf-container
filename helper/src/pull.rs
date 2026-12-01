@@ -115,7 +115,9 @@ async fn resolve(registry: &Registry, image: &ImageRef, platform: &Platform) -> 
     let top_desc = Descriptor::new(&top_type, &top.digest, top.bytes.len() as u64);
     let (manifest_desc, manifest_bytes) = if is_index(&top_type) {
         let index: Index = serde_json::from_slice(&top.bytes).context("invalid image index")?;
-        let child = index.select(platform).with_context(|| format!("{image} has no {platform} image"))?;
+        let child = index.select(platform).with_context(|| {
+            format!("{image} has no {platform} image (it has {}); pick one with --platform", index.platforms())
+        })?;
         let m =
             registry.manifest(&child.digest).await?.with_context(|| format!("manifest {} not found", child.digest))?;
         (child.clone(), m.bytes)
