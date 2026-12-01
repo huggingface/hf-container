@@ -1,6 +1,6 @@
 [project]
 name = "hf-container"
-version = "0.7.0"
+version = "0.7.1"
 description = "Fast build, push, pull and run of container images on the Hugging Face registry"
 readme = "README.md"
 requires-python = ">=3.10"
