@@ -58,6 +58,12 @@ class Layout:
         return f"{os.getuid()}:{os.getgid()}"
 
 
+def native(env: dict[str, str]) -> dict[str, str]:
+    """`env` for the `docker` commands that pull and run the helper image: it runs on the daemon's own
+    platform, whatever DOCKER_DEFAULT_PLATFORM picks for the user's images."""
+    return {k: v for k, v in env.items() if k != "DOCKER_DEFAULT_PLATFORM"}
+
+
 class Helper:
     """Runs helper containers against one daemon's image store, or none (`copy`)."""
 
@@ -100,7 +106,7 @@ class Helper:
         click.echo(f"Pulling the helper image {self.image.split('@')[0]}", err=True)
         with anonymous() as env:
             # On failure, `docker run` pulls it with the user's credentials and reports why.
-            subprocess.run(["docker", "pull", "-q", self.image], env=env, capture_output=True)
+            subprocess.run(["docker", "pull", "-q", self.image], env=native(env), capture_output=True)
 
     def start(
         self, op: list[str], token: str | None, layout: Layout | None = None, progress: Progress | None = None
@@ -110,6 +116,7 @@ class Helper:
             self.fetch()
             proc = subprocess.Popen(
                 self.command(op, layout),
+                env=native(dict(os.environ)),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE if progress else None,

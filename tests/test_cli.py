@@ -19,7 +19,8 @@ import json, os, sys
 args = sys.argv[1:]
 def record(**extra):
     with open(os.environ["FAKE_DOCKER_LOG"], "a") as f:
-        f.write(json.dumps({{"args": args, **extra}}) + "\\n")
+        platform = os.environ.get("DOCKER_DEFAULT_PLATFORM")
+        f.write(json.dumps({{"args": args, "default_platform": platform, **extra}}) + "\\n")
 if args[:1] == ["info"]:
     print(os.environ.get("FAKE_DOCKER_INFO") or {json.dumps(INFO)!r})
 elif args[:2] == ["buildx", "inspect"]:
@@ -160,9 +161,11 @@ def test_run_pulls_the_platform_it_runs(hfi):
     _, (helper, _) = hfi("run", "--platform=linux/amd64", "cr.hf.co/a/b:v1", "--platform", "x")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
     assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
-    _, (helper, _) = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
+    _, (helper, run) = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
     assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
+    # The helper itself runs on the daemon's platform; the user's container on the one asked for.
+    assert (helper["default_platform"], run["default_platform"]) == (None, "linux/amd64")
     _, (helper, _) = hfi("run", "--platform", "linux/s390x", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/s390x", "--if-stale"]
 
