@@ -26,8 +26,9 @@ $ hf extensions install hf-image
 
 - **Layers are stored as uncompressed tar** (digest = the layer's `diff_id`), so
   [Xet](https://huggingface.co/docs/hub/xet) deduplicates them chunk by chunk across versions,
-  images and users. Rebuilding a 2 GB layer that changed by 100 MB uploads ~100 MB; pulling it over
-  the previous version downloads ~100 MB.
+  images and users. Rebuilding a 2 GB layer that changed by 100 MB uploads ~100 MB. A pull
+  downloads each layer it lacks in full, unless `HF_IMAGE_CHUNK_CACHE_BYTES` sets a chunk cache
+  ([configuration](#configuration)).
 - **No gzip.** BuildKit exports uncompressed layers, push and pull never compress, and unpacking a
   plain tar runs at disk speed.
 - **Bytes go straight between your machine and Xet**, over many connections. The registry only sees
