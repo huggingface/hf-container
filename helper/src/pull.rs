@@ -26,12 +26,11 @@ pub struct PullOpts {
     pub token: Option<String>,
     pub platform: Platform,
     pub target: Target,
-    /// Keeps a local image that holds the platform and is current, that the registry does not
-    /// have, or that it cannot be asked about.
+    /// Keeps a local image that is current, that the registry does not have, or that it cannot
+    /// be asked about; with `platform_asked`, only one that holds the platform.
     pub if_stale: bool,
-    /// `platform` is the daemon's, not one asked for: `if_stale` also keeps a local image that has
-    /// no manifest for it, which Docker runs anyway.
-    pub default_platform: bool,
+    /// `platform` was asked for (not the daemon's): Docker then runs no other one.
+    pub platform_asked: bool,
 }
 
 /// Where a pull writes.
@@ -65,7 +64,7 @@ pub async fn pull(opts: PullOpts) -> anyhow::Result<String> {
         if let Some(local) = local? {
             let remote = remote.map(|r| r.map(|m| m.digest));
             let held = holds(cd, &local, &opts.platform);
-            match verdict(&local.digest, &remote, opts.default_platform, held).await? {
+            match verdict(&local.digest, &remote, opts.platform_asked, held).await? {
                 Verdict::Keep => {
                     if let Err(e) = remote {
                         tracing::warn!("{e:#}: running the local image");
@@ -97,26 +96,21 @@ enum Verdict {
 }
 
 /// `--if-stale`'s verdict on the local image `local`, given the registry's digest for its name
-/// (`None`: it has none; an error: it could not be asked). What the store holds of the platform is
-/// awaited only when the digests don't settle it.
+/// (`None`: it has none; an error: it could not be asked). Whether the store holds the platform is
+/// awaited only for a platform asked for, when the digests don't settle it: with none asked, Docker
+/// runs what the image has.
 async fn verdict(
     local: &str,
     remote: &anyhow::Result<Option<String>>,
-    default_platform: bool,
-    held: impl Future<Output = anyhow::Result<Held>>,
+    platform_asked: bool,
+    held: impl Future<Output = anyhow::Result<bool>>,
 ) -> anyhow::Result<Verdict> {
     if let Ok(Some(digest)) = remote
         && digest != local
     {
         return Ok(Verdict::Stale);
     }
-    Ok(match held.await? {
-        Held::All => Verdict::Keep,
-        Held::Part => Verdict::Lacks,
-        // Docker runs it, with a warning, when no platform was asked for.
-        Held::Unnamed if default_platform => Verdict::Keep,
-        Held::Unnamed => Verdict::Lacks,
-    })
+    Ok(if !platform_asked || held.await? { Verdict::Keep } else { Verdict::Lacks })
 }
 
 async fn fetch_image(opts: PullOpts, registry: Arc<Registry>, name: String, start: Instant) -> anyhow::Result<String> {
@@ -181,38 +175,27 @@ impl Content for Containerd {
     }
 }
 
-/// What a local image holds of a platform.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Held {
-    /// Its manifest, config and layers: what a pull of it writes.
-    All,
-    /// The image names its manifest, but some of that content is missing.
-    Part,
-    /// The image names no manifest for it, or does not parse.
-    Unnamed,
-}
-
-/// What the local image `top` holds of `platform`.
+/// Whether the local image `top` holds `platform`'s manifest, config and layers: what a pull of
+/// that platform writes. Content that does not parse counts as not held, and is pulled again.
 async fn holds(
     store: &impl Content,
     top: &containerd_client::types::Descriptor,
     platform: &Platform,
-) -> anyhow::Result<Held> {
-    let Some(top_bytes) = store.get(&top.digest).await? else { return Ok(Held::Part) };
+) -> anyhow::Result<bool> {
+    let Some(top_bytes) = store.get(&top.digest).await? else { return Ok(false) };
     let manifest_bytes = if is_index(&media_type(&top.media_type, &top_bytes)) {
-        let Ok(index) = serde_json::from_slice::<Index>(&top_bytes) else { return Ok(Held::Unnamed) };
-        let Some(child) = index.select(platform) else { return Ok(Held::Unnamed) };
+        let Ok(index) = serde_json::from_slice::<Index>(&top_bytes) else { return Ok(false) };
+        let Some(child) = index.select(platform) else { return Ok(false) };
         match store.get(&child.digest).await? {
             Some(b) => b,
-            None => return Ok(Held::Part),
+            None => return Ok(false),
         }
     } else {
         top_bytes
     };
-    let Ok(manifest) = serde_json::from_slice::<Manifest>(&manifest_bytes) else { return Ok(Held::Unnamed) };
+    let Ok(manifest) = serde_json::from_slice::<Manifest>(&manifest_bytes) else { return Ok(false) };
     let blobs = std::iter::once(&manifest.config).chain(&manifest.layers).map(|d| store.has(&d.digest));
-    let all = futures::future::try_join_all(blobs).await?.into_iter().all(|h| h);
-    Ok(if all { Held::All } else { Held::Part })
+    Ok(futures::future::try_join_all(blobs).await?.into_iter().all(|h| h))
 }
 
 /// An index's GC labels: each child as `m.<its position>`, local or not, so a platform pulled later
@@ -572,7 +555,7 @@ mod tests {
     async fn pull_into(image: ImageRef, out: &Path) -> anyhow::Result<String> {
         let platform = Platform::parse("linux/arm64")?;
         let target = Target::Layout(out.into());
-        pull(PullOpts { image, token: None, platform, target, if_stale: false, default_platform: false }).await
+        pull(PullOpts { image, token: None, platform, target, if_stale: false, platform_asked: false }).await
     }
 
     fn temp_dir() -> PathBuf {
@@ -658,7 +641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_a_local_image_holds_of_a_platform() {
+    async fn a_local_image_holds_a_platform_only_with_its_manifest_config_and_layers() {
         let (arm, [config, layer]) = image("arm64");
         let (amd, _) = image("amd64");
         let index = index_of(&[("amd64", &amd), ("arm64", &arm)]);
@@ -666,58 +649,54 @@ mod tests {
         let store = Fake::with([index.clone(), arm.clone(), config, layer.clone()]);
         let top = descriptor(OCI_INDEX, &index);
         let platform = |p: &str| Platform::parse(p).unwrap();
-        assert_eq!(holds(&store, &top, &platform("linux/arm64")).await.unwrap(), Held::All);
-        assert_eq!(holds(&store, &top, &platform("linux/amd64")).await.unwrap(), Held::Part);
-        assert_eq!(holds(&store, &top, &platform("linux/s390x")).await.unwrap(), Held::Unnamed);
+        assert!(holds(&store, &top, &platform("linux/arm64")).await.unwrap());
+        assert!(!holds(&store, &top, &platform("linux/amd64")).await.unwrap());
+        assert!(!holds(&store, &top, &platform("linux/s390x")).await.unwrap());
         // A single-platform image is its own manifest, whatever the platform.
         let single = descriptor(OCI_MANIFEST, &arm);
-        assert_eq!(holds(&store, &single, &platform("linux/amd64")).await.unwrap(), Held::All);
+        assert!(holds(&store, &single, &platform("linux/amd64")).await.unwrap());
         let garbled = Bytes::from_static(b"{");
         let garbled_store = Fake::with([garbled.clone()]);
         let garbled_top = descriptor(OCI_INDEX, &garbled);
-        assert_eq!(holds(&garbled_store, &garbled_top, &platform("linux/arm64")).await.unwrap(), Held::Unnamed);
+        assert!(!holds(&garbled_store, &garbled_top, &platform("linux/arm64")).await.unwrap());
 
         store.remove(&sha256(&layer));
-        assert_eq!(holds(&store, &top, &platform("linux/arm64")).await.unwrap(), Held::Part);
+        assert!(!holds(&store, &top, &platform("linux/arm64")).await.unwrap());
         store.remove(&sha256(&index));
-        assert_eq!(holds(&store, &top, &platform("linux/arm64")).await.unwrap(), Held::Part);
+        assert!(!holds(&store, &top, &platform("linux/arm64")).await.unwrap());
     }
 
     #[tokio::test]
-    async fn if_stale_keeps_a_current_local_image_that_holds_the_platform() {
+    async fn if_stale_checks_the_platform_only_when_one_was_asked_for() {
         let local = "sha256:local";
         let remote = |r: &str| match r {
             "same" => Ok(Some(local.to_string())),
+            "other" => Ok(Some("sha256:other".to_string())),
             "absent" => Ok(None),
             _ => Err(anyhow::anyhow!("unreachable")),
         };
-        use {Held::*, Verdict::*};
-        // The registry's answer, what the store holds, whether the platform is the default: the verdict.
+        use Verdict::*;
+        // A platform asked for: the registry's answer, whether the store holds it, the verdict.
         let cases = [
-            ("same", All, false, Keep),
-            ("same", All, true, Keep),
-            ("same", Part, true, Lacks),
-            ("same", Unnamed, true, Keep),
-            ("same", Unnamed, false, Lacks),
-            ("absent", All, false, Keep),
-            ("absent", Part, true, Lacks),
-            ("absent", Unnamed, true, Keep),
-            ("absent", Unnamed, false, Lacks),
-            ("down", All, false, Keep),
-            ("down", Part, true, Lacks),
-            ("down", Unnamed, true, Keep),
-            ("down", Unnamed, false, Lacks),
+            ("same", true, Keep),
+            ("same", false, Lacks),
+            ("absent", true, Keep),
+            ("absent", false, Lacks),
+            ("down", true, Keep),
+            ("down", false, Lacks),
         ];
-        for (answer, held, default, want) in cases {
-            let got = verdict(local, &remote(answer), default, async { Ok(held) }).await.unwrap();
-            assert_eq!(got, want, "{answer} {held:?} default={default}");
+        for (answer, held, want) in cases {
+            let got = verdict(local, &remote(answer), true, async { Ok(held) }).await.unwrap();
+            assert_eq!(got, want, "{answer} held={held}");
         }
-        // Another digest settles it: the store is not asked.
-        for default in [false, true] {
-            let other = Ok(Some("sha256:other".to_string()));
-            let got = verdict(local, &other, default, async { bail!("asked") }).await.unwrap();
-            assert_eq!(got, Stale);
+        // With none asked, as 0.6.0: the digests alone, the store is not asked.
+        for (answer, want) in [("same", Keep), ("absent", Keep), ("down", Keep), ("other", Stale)] {
+            let got = verdict(local, &remote(answer), false, async { bail!("asked") }).await.unwrap();
+            assert_eq!(got, want, "{answer}");
         }
+        // Another digest settles it either way.
+        let got = verdict(local, &remote("other"), true, async { bail!("asked") }).await.unwrap();
+        assert_eq!(got, Stale);
     }
 
     #[tokio::test]

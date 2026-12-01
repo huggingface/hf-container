@@ -84,7 +84,7 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
 
 | Variable | Default | |
 |---|---|---|
-| `DOCKER_DEFAULT_PLATFORM` | the daemon's platform | the platform `pull` and `run` take without `--platform`, as for `docker pull` and `docker run` |
+| `DOCKER_DEFAULT_PLATFORM` | the daemon's platform | the platform `pull` and `run` take without `--platform`, as for `docker pull` and `docker run` (`amd64` alone is `linux/amd64`) |
 | `HF_IMAGE_CONCURRENCY` | 6 | blobs transferred at once, across an image's platforms; also manifests fetched and put at once |
 | `HF_IMAGE_CHUNK_CACHE_BYTES` | 0 (off) | Xet chunk cache for pulls, in bytes: re-pulls of rebuilt layers get cheaper, cold pulls slower |
 | `HF_IMAGE_CACHE_VOLUME` | `hf-image-cache` | named volume for the helper's Xet caches |

@@ -34,12 +34,24 @@ def cli(ctx: click.Context, token: str | None) -> None:
     ctx.obj = token
 
 
+ARCHITECTURES = {"386", "amd64", "arm", "arm64", "loong64", "mips64", "mips64le", "ppc64le", "riscv64", "s390x"}
+ARCHITECTURES |= {"aarch64", "armel", "armhf", "armv6l", "armv7l", "i386", "x86", "x86-64", "x86_64"}
+"""What a lone DOCKER_DEFAULT_PLATFORM may name, Docker's spellings included: `linux/<it>`."""
+
+
 def pick_platform(asked: str | None, daemon: Daemon) -> tuple[str, bool]:
-    """The platform to pull, and whether it is the daemon's rather than one asked for: `--platform`,
-    else DOCKER_DEFAULT_PLATFORM, else the daemon's, as `docker pull` and `docker run` pick it."""
-    if asked := asked or os.environ.get("DOCKER_DEFAULT_PLATFORM"):
-        return asked, False
-    return daemon.platform, True
+    """The platform to pull, and whether it was asked for: `--platform`, else DOCKER_DEFAULT_PLATFORM,
+    else the daemon's, as `docker pull` and `docker run` pick it."""
+    if asked:
+        return asked, True
+    if default := os.environ.get("DOCKER_DEFAULT_PLATFORM"):
+        parts = default.split("/")
+        if len(parts) == 1 and default.lower() in ARCHITECTURES:
+            return f"linux/{default}", True
+        if len(parts) in (2, 3) and all(parts):
+            return default, True
+        raise click.ClickException(f"DOCKER_DEFAULT_PLATFORM={default} is not <os>/<arch>[/<variant>] or <arch>")
+    return daemon.platform, False
 
 
 def hf_token(explicit: str | None) -> str | None:
@@ -178,10 +190,10 @@ def run(token: str | None, args: tuple[str, ...]) -> None:
         raise click.ClickException("no <registry>/<namespace>/<name> image in the arguments")
     image = ImageRef.parse(args[at])
     daemon = Daemon.detect()
-    platform, default = pick_platform(docker.option(list(args[:at]), "--platform"), daemon)
-    op = ["pull", str(image), "--platform", platform, "--if-stale"]
-    # Docker runs a local image without the daemon's platform (with a warning), but not without one asked for.
-    Helper(daemon).run([*op, "--default-platform"] if default else op, hf_token(token))
+    platform, asked = pick_platform(docker.option(list(args[:at]), "--platform"), daemon)
+    # Docker runs no other platform than one asked for: the helper then checks the local image has it.
+    helper = Helper(daemon, env={"HF_IMAGE_PLATFORM_ASKED": "1"} if asked else None)
+    helper.run(["pull", str(image), "--platform", platform, "--if-stale"], hf_token(token))
     sys.stdout.flush()
     sys.stderr.flush()
     os.execvp("docker", ["docker", "run", *args])

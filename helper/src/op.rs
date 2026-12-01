@@ -28,9 +28,10 @@ pub enum Op {
         platform: String,
         #[arg(long)]
         if_stale: bool,
-        /// `--platform` is the daemon's, not one the user asked for.
-        #[arg(long)]
-        default_platform: bool,
+        /// `--platform` was asked for, not the daemon's. An environment variable, so that a CLI
+        /// newer than its helper never sends an argument the helper refuses.
+        #[arg(long, env = "HF_IMAGE_PLATFORM_ASKED", value_parser = clap::builder::FalseyValueParser::new())]
+        platform_asked: bool,
         #[arg(long)]
         output: Option<PathBuf>,
         /// `<uid>:<gid>` that gets what the pull writes to `--output`.
@@ -67,13 +68,13 @@ impl Op {
         let mut host = HostLink::attach();
         let token = host.token().await?;
         match self {
-            Op::Pull { image, platform, if_stale, default_platform, output, owner } => {
+            Op::Pull { image, platform, if_stale, platform_asked, output, owner } => {
                 let target = match &output {
                     Some(dir) => Target::Layout(dir.clone()),
                     None => Target::Store(Self::store(store)?.connect().await?),
                 };
                 let (image, platform) = (ImageRef::parse(&image)?, Platform::parse(&platform)?);
-                let opts = PullOpts { image, token, platform, target, if_stale, default_platform };
+                let opts = PullOpts { image, token, platform, target, if_stale, platform_asked };
                 let pulled = tokio::select! {
                     digest = pull(opts) => digest,
                     () = host.stopped() => Err(anyhow!("stopped")),

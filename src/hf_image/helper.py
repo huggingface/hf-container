@@ -61,11 +61,13 @@ class Layout:
 class Helper:
     """Runs helper containers against one daemon's image store, or none (`copy`)."""
 
-    def __init__(self, daemon: Daemon | None, network: str = "host"):
+    def __init__(self, daemon: Daemon | None, network: str = "host", env: dict[str, str] | None = None):
         self.image = os.environ.get("HF_IMAGE_HELPER_IMAGE") or HELPER_IMAGE
         self.daemon = daemon
         self.network = network
         """`docker run --network`: BuildKit's network, or the daemon's."""
+        self.env = env or {}
+        """Set in the helper's environment: options that a helper older than this CLI ignores."""
 
     def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
         volume = os.environ.get("HF_IMAGE_CACHE_VOLUME") or CACHE_VOLUME
@@ -83,6 +85,8 @@ class Helper:
         for name in sorted(os.environ):
             if name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE"):
                 cmd += ["-e", name]
+        for name, value in sorted(self.env.items()):
+            cmd += ["-e", f"{name}={value}"]
         cmd.append(self.image)
         if store:
             d = self.daemon

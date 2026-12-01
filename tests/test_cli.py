@@ -94,6 +94,16 @@ def test_pull_takes_the_default_platform_docker_takes(hfi):
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/s390x"]
 
 
+def test_a_lone_default_architecture_is_linux(hfi):
+    _, (helper, _) = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="amd64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
+    _, (helper,) = hfi("pull", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="x86_64")
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/x86_64"]
+    for bad in ("linux", "linux/", "a/b/c/d"):
+        done, calls = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM=bad)
+        assert done.returncode == 1 and f"DOCKER_DEFAULT_PLATFORM={bad} is not" in done.stderr and not calls
+
+
 def test_pull_layout(hfi, tmp_path: Path):
     done, (helper,) = hfi("pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "-o", "out")
     assert done.returncode == 0, done.stderr
@@ -139,15 +149,20 @@ def test_run(hfi):
     args = ["--rm", "-it", "-e", "A=b", "cr.hf.co/a/b:v1", "sh", "-c", "echo --token x"]
     done, (helper, run) = hfi("run", *args)
     assert done.returncode == 0, done.stderr
-    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/aarch64", "--if-stale", "--default-platform"]
+    assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/aarch64", "--if-stale"]
+    assert not any("HF_IMAGE_PLATFORM_ASKED" in a for a in helper["args"])
     assert run["args"] == ["run", *args]
 
 
 def test_run_pulls_the_platform_it_runs(hfi):
+    # Asked for: the helper checks the local image has it. In its environment, which older helpers ignore.
+    asked = ["-e", "HF_IMAGE_PLATFORM_ASKED=1", "helper:test"]
     _, (helper, _) = hfi("run", "--platform=linux/amd64", "cr.hf.co/a/b:v1", "--platform", "x")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
+    assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
     _, (helper, _) = hfi("run", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/amd64", "--if-stale"]
+    assert helper["args"][helper["args"].index("helper:test") - 2 :][:3] == asked
     _, (helper, _) = hfi("run", "--platform", "linux/s390x", "cr.hf.co/a/b:v1", DOCKER_DEFAULT_PLATFORM="linux/amd64")
     assert op(helper) == ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/s390x", "--if-stale"]
 
