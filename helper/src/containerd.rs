@@ -139,6 +139,10 @@ impl Containerd {
 
     /// Sets `labels` on content that exists; its other labels stay.
     pub async fn label(&self, digest: &str, labels: HashMap<String, String>) -> anyhow::Result<()> {
+        // An empty mask would replace every label.
+        if labels.is_empty() {
+            return Ok(());
+        }
         let paths = labels.keys().map(|k| format!("labels.{k}")).collect();
         let info = Info { digest: digest.into(), labels, ..Default::default() };
         let update = UpdateRequest { info: Some(info), update_mask: Some(prost_types::FieldMask { paths }) };
@@ -203,11 +207,7 @@ impl Containerd {
         commit.labels = labels;
         let _ = tx.send(commit).await;
         drop(tx);
-        match acks.await? {
-            Ok(_) => Ok(true),
-            Err(s) if s.code() == Code::AlreadyExists => Ok(false),
-            Err(s) => bail!("containerd refused {digest}: {}", s.message()),
-        }
+        written(acks.await?.map(drop), digest)
     }
 
     pub async fn put(&self, digest: &str, bytes: Bytes, labels: HashMap<String, String>) -> anyhow::Result<bool> {
@@ -341,6 +341,15 @@ impl From<&oci::Descriptor> for Descriptor {
     }
 }
 
+/// Whether a write's commit wrote: content already there is refused as `AlreadyExists`.
+fn written(commit: Result<(), tonic::Status>, digest: &str) -> anyhow::Result<bool> {
+    match commit {
+        Ok(()) => Ok(true),
+        Err(s) if s.code() == Code::AlreadyExists => Ok(false),
+        Err(s) => bail!("containerd refused {digest}: {}", s.message()),
+    }
+}
+
 /// RFC 3339 to the second, as `containerd.io/gc.expire` wants it.
 fn rfc3339(t: SystemTime) -> String {
     let mut ts = prost_types::Timestamp::from(t);
@@ -364,6 +373,14 @@ mod tests {
         assert_eq!(got, vec![mount("overlay", "overlay", &["rw", "upperdir=/s/1/fs"])]);
         let layered = vec![mount("overlay", "overlay", &["upperdir=/s/2/fs", "lowerdir=/s/1/fs"])];
         assert_eq!(Containerd::upper_only(layered.clone()), layered);
+    }
+
+    #[test]
+    fn a_write_of_content_already_there_writes_nothing() {
+        assert!(written(Ok(()), "d").unwrap());
+        assert!(!written(Err(tonic::Status::already_exists("exists")), "d").unwrap());
+        let err = written(Err(tonic::Status::failed_precondition("bad size")), "d").unwrap_err();
+        assert_eq!(err.to_string(), "containerd refused d: bad size");
     }
 
     #[test]

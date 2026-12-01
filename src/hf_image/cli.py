@@ -34,6 +34,14 @@ def cli(ctx: click.Context, token: str | None) -> None:
     ctx.obj = token
 
 
+def pick_platform(asked: str | None, daemon: Daemon) -> tuple[str, bool]:
+    """The platform to pull, and whether it is the daemon's rather than one asked for: `--platform`,
+    else DOCKER_DEFAULT_PLATFORM, else the daemon's, as `docker pull` and `docker run` pick it."""
+    if asked := asked or os.environ.get("DOCKER_DEFAULT_PLATFORM"):
+        return asked, False
+    return daemon.platform, True
+
+
 def hf_token(explicit: str | None) -> str | None:
     if explicit:
         return explicit
@@ -135,7 +143,9 @@ def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> 
 
 @cli.command()
 @click.argument("image")
-@click.option("--platform", help="<os>/<arch>[/<variant>] (default: the daemon's platform).")
+@click.option(
+    "--platform", help="<os>/<arch>[/<variant>] (default: DOCKER_DEFAULT_PLATFORM, else the daemon's platform)."
+)
 @click.option(
     "-o",
     "--output",
@@ -147,7 +157,7 @@ def pull(token: str | None, image: str, platform: str | None, output: Path | Non
     """Pull straight from Xet into Docker's containerd store (or an OCI layout with -o)."""
     ref = ImageRef.parse(image)
     daemon = Daemon.detect()
-    op = ["pull", str(ref), "--platform", platform or daemon.platform]
+    op = ["pull", str(ref), "--platform", pick_platform(platform, daemon)[0]]
     layout = None
     if output is not None:
         output.mkdir(parents=True, exist_ok=True)
@@ -168,8 +178,10 @@ def run(token: str | None, args: tuple[str, ...]) -> None:
         raise click.ClickException("no <registry>/<namespace>/<name> image in the arguments")
     image = ImageRef.parse(args[at])
     daemon = Daemon.detect()
-    platform = docker.option(list(args[:at]), "--platform") or daemon.platform
-    Helper(daemon).run(["pull", str(image), "--platform", platform, "--if-stale"], hf_token(token))
+    platform, default = pick_platform(docker.option(list(args[:at]), "--platform"), daemon)
+    op = ["pull", str(image), "--platform", platform, "--if-stale"]
+    # Docker runs a local image without the daemon's platform (with a warning), but not without one asked for.
+    Helper(daemon).run([*op, "--default-platform"] if default else op, hf_token(token))
     sys.stdout.flush()
     sys.stderr.flush()
     os.execvp("docker", ["docker", "run", *args])

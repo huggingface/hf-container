@@ -68,9 +68,13 @@ mod tests {
         let cli =
             parse(&[&store[..], &["pull", "cr.hf.co/a/b:v1", "--platform", "linux/arm64", "--if-stale"]].concat());
         assert_eq!(cli.store().unwrap().namespace, "moby");
-        assert!(
-            matches!(cli.op, Op::Pull { if_stale: true, output: None, ref platform, .. } if platform == "linux/arm64")
-        );
+        assert!(matches!(
+            cli.op,
+            Op::Pull { if_stale: true, default_platform: false, output: None, ref platform, .. } if platform == "linux/arm64"
+        ));
+        let run = ["pull", "cr.hf.co/a/b:v1", "--platform", "linux/arm64", "--if-stale", "--default-platform"];
+        let cli = parse(&[&store[..], &run].concat());
+        assert!(matches!(cli.op, Op::Pull { if_stale: true, default_platform: true, .. }));
 
         let cli = parse(&[
             "pull",

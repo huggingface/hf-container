@@ -29,6 +29,9 @@ pub struct PullOpts {
     /// Keeps a local image that holds the platform and is current, that the registry does not
     /// have, or that it cannot be asked about.
     pub if_stale: bool,
+    /// `platform` is the daemon's, not one asked for: `if_stale` also keeps a local image that has
+    /// no manifest for it, which Docker runs anyway.
+    pub default_platform: bool,
 }
 
 /// Where a pull writes.
@@ -51,36 +54,69 @@ pub async fn pull(opts: PullOpts) -> anyhow::Result<String> {
     let start = Instant::now();
     let registry = Registry::new(&opts.image, opts.token.clone(), false)?;
     let name = local_name(&opts.image);
-    let mut missing = false;
+    let mut lacks = false;
     if opts.if_stale
         && let Target::Store(cd) = &opts.target
     {
         let reference = opts.image.reference();
-        // One attempt: the local image is the fallback, so `run` doesn't wait on retries.
+        // One attempt: when the registry doesn't answer, `run` keeps the local image without waiting
+        // on retries (a pull it needs anyway retries).
         let (local, remote) = tokio::join!(cd.image(&name), registry.manifest_once(&reference));
         if let Some(local) = local? {
-            // Another platform of it alone would have Docker pull this one, or run that one emulated.
-            missing = !holds(cd, &local, &opts.platform).await?;
-            let current = !missing
-                && match remote {
-                    Ok(Some(r)) => r.digest == local.digest,
-                    Ok(None) => true,
-                    Err(e) => {
+            let remote = remote.map(|r| r.map(|m| m.digest));
+            let held = holds(cd, &local, &opts.platform);
+            match verdict(&local.digest, &remote, opts.default_platform, held).await? {
+                Verdict::Keep => {
+                    if let Err(e) = remote {
                         tracing::warn!("{e:#}: running the local image");
-                        true
                     }
-                };
-            if current {
-                return Ok(local.digest);
+                    return Ok(local.digest);
+                }
+                Verdict::Stale => {}
+                Verdict::Lacks => lacks = true,
             }
         }
     }
     let platform = opts.platform.clone();
     let pulled = fetch_image(opts, registry, name, start).await;
-    if missing {
+    if lacks {
         return pulled.with_context(|| format!("the local image has no {platform} image, and pulling it failed"));
     }
     pulled
+}
+
+/// What `--if-stale` does with a local image.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Keep,
+    /// The registry has another image under its name: pull.
+    Stale,
+    /// It lacks the platform, which Docker would pull itself (or fail to), or run another one
+    /// emulated: pull.
+    Lacks,
+}
+
+/// `--if-stale`'s verdict on the local image `local`, given the registry's digest for its name
+/// (`None`: it has none; an error: it could not be asked). What the store holds of the platform is
+/// awaited only when the digests don't settle it.
+async fn verdict(
+    local: &str,
+    remote: &anyhow::Result<Option<String>>,
+    default_platform: bool,
+    held: impl Future<Output = anyhow::Result<Held>>,
+) -> anyhow::Result<Verdict> {
+    if let Ok(Some(digest)) = remote
+        && digest != local
+    {
+        return Ok(Verdict::Stale);
+    }
+    Ok(match held.await? {
+        Held::All => Verdict::Keep,
+        Held::Part => Verdict::Lacks,
+        // Docker runs it, with a warning, when no platform was asked for.
+        Held::Unnamed if default_platform => Verdict::Keep,
+        Held::Unnamed => Verdict::Lacks,
+    })
 }
 
 async fn fetch_image(opts: PullOpts, registry: Arc<Registry>, name: String, start: Instant) -> anyhow::Result<String> {
@@ -116,11 +152,15 @@ async fn fetch_image(opts: PullOpts, registry: Arc<Registry>, name: String, star
     Ok(resolved.top.digest)
 }
 
-/// Content as the local check reads it: containerd's store, or a map in tests.
+/// The content store as the local check and the index write use it: containerd's, or a fake in tests.
 trait Content {
     /// A manifest or an index, `None` when it is not there.
     async fn get(&self, digest: &str) -> anyhow::Result<Option<Bytes>>;
     async fn has(&self, digest: &str) -> anyhow::Result<bool>;
+    /// Writes content with `labels`; content already there keeps its own labels. Returns whether it wrote.
+    async fn put(&self, digest: &str, bytes: Bytes, labels: HashMap<String, String>) -> anyhow::Result<bool>;
+    /// Sets `labels` on content that is there; its other labels stay.
+    async fn label(&self, digest: &str, labels: HashMap<String, String>) -> anyhow::Result<()>;
 }
 
 impl Content for Containerd {
@@ -131,36 +171,66 @@ impl Content for Containerd {
     async fn has(&self, digest: &str) -> anyhow::Result<bool> {
         Ok(self.info(digest).await?.is_some())
     }
+
+    async fn put(&self, digest: &str, bytes: Bytes, labels: HashMap<String, String>) -> anyhow::Result<bool> {
+        Containerd::put(self, digest, bytes, labels).await
+    }
+
+    async fn label(&self, digest: &str, labels: HashMap<String, String>) -> anyhow::Result<()> {
+        Containerd::label(self, digest, labels).await
+    }
 }
 
-/// Whether the local image `top` holds `platform`'s manifest, config and layers: what a pull of
-/// that platform writes. Content that does not parse counts as not held, and is pulled again.
+/// What a local image holds of a platform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Held {
+    /// Its manifest, config and layers: what a pull of it writes.
+    All,
+    /// The image names its manifest, but some of that content is missing.
+    Part,
+    /// The image names no manifest for it, or does not parse.
+    Unnamed,
+}
+
+/// What the local image `top` holds of `platform`.
 async fn holds(
     store: &impl Content,
     top: &containerd_client::types::Descriptor,
     platform: &Platform,
-) -> anyhow::Result<bool> {
-    let Some(top_bytes) = store.get(&top.digest).await? else { return Ok(false) };
+) -> anyhow::Result<Held> {
+    let Some(top_bytes) = store.get(&top.digest).await? else { return Ok(Held::Part) };
     let manifest_bytes = if is_index(&media_type(&top.media_type, &top_bytes)) {
-        let Ok(index) = serde_json::from_slice::<Index>(&top_bytes) else { return Ok(false) };
-        let Some(child) = index.select(platform) else { return Ok(false) };
+        let Ok(index) = serde_json::from_slice::<Index>(&top_bytes) else { return Ok(Held::Unnamed) };
+        let Some(child) = index.select(platform) else { return Ok(Held::Unnamed) };
         match store.get(&child.digest).await? {
             Some(b) => b,
-            None => return Ok(false),
+            None => return Ok(Held::Part),
         }
     } else {
         top_bytes
     };
-    let Ok(manifest) = serde_json::from_slice::<Manifest>(&manifest_bytes) else { return Ok(false) };
+    let Ok(manifest) = serde_json::from_slice::<Manifest>(&manifest_bytes) else { return Ok(Held::Unnamed) };
     let blobs = std::iter::once(&manifest.config).chain(&manifest.layers).map(|d| store.has(&d.digest));
-    Ok(futures::future::try_join_all(blobs).await?.into_iter().all(|h| h))
+    let all = futures::future::try_join_all(blobs).await?.into_iter().all(|h| h);
+    Ok(if all { Held::All } else { Held::Part })
 }
 
-/// An index's GC labels: each child by its position, local or not, as Docker labels them, so a
-/// platform pulled later is kept too.
+/// An index's GC labels: each child as `m.<its position>`, local or not, so a platform pulled later
+/// is kept too. containerd's own pull numbers image manifests and nested indexes apart; GC follows
+/// any `gc.ref.content` key, so only distinct keys matter.
 fn index_labels(index: &Index) -> HashMap<String, String> {
     let children = index.manifests.iter().enumerate();
     children.map(|(i, m)| (format!("containerd.io/gc.ref.content.m.{i}"), m.digest.clone())).collect()
+}
+
+/// Writes the index `digest` referencing all its children, also over an index already local, which an
+/// earlier pull may have labelled for its own platform only.
+async fn put_index(store: &impl Content, digest: &str, bytes: Bytes, index: &Index) -> anyhow::Result<()> {
+    let labels = index_labels(index);
+    if !store.put(digest, bytes, labels.clone()).await? {
+        store.label(digest, labels).await?;
+    }
+    Ok(())
 }
 
 pub fn local_name(image: &ImageRef) -> String {
@@ -342,11 +412,7 @@ async fn write_image(
     cd.put(&r.manifest_desc.digest, r.manifest_bytes.clone(), labels).await?;
     if r.top.digest != r.manifest_desc.digest {
         let index: Index = serde_json::from_slice(&r.top_bytes).context("invalid image index")?;
-        let labels = index_labels(&index);
-        if !cd.put(&r.top.digest, r.top_bytes.clone(), labels.clone()).await? {
-            // Already local: labelled by an earlier pull, maybe for its own platform only.
-            cd.label(&r.top.digest, labels).await?;
-        }
+        put_index(cd.as_ref(), &r.top.digest, r.top_bytes.clone(), &index).await?;
     }
     cd.put_image(&local_name(image), (&r.top).into()).await?;
     Ok(local)
@@ -505,7 +571,8 @@ mod tests {
     /// Pulls `image` into the layout `out`.
     async fn pull_into(image: ImageRef, out: &Path) -> anyhow::Result<String> {
         let platform = Platform::parse("linux/arm64")?;
-        pull(PullOpts { image, token: None, platform, target: Target::Layout(out.into()), if_stale: false }).await
+        let target = Target::Layout(out.into());
+        pull(PullOpts { image, token: None, platform, target, if_stale: false, default_platform: false }).await
     }
 
     fn temp_dir() -> PathBuf {
@@ -518,18 +585,53 @@ mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
-    impl Content for HashMap<String, Bytes> {
-        async fn get(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
-            Ok(HashMap::get(self, digest).cloned())
+    /// An in-memory content store: like containerd's, a write of content already there keeps its labels.
+    #[derive(Default)]
+    struct Fake(std::sync::Mutex<HashMap<String, (Bytes, Labels)>>);
+
+    type Labels = HashMap<String, String>;
+
+    impl Fake {
+        fn with(blobs: impl IntoIterator<Item = Bytes>) -> Self {
+            Self(std::sync::Mutex::new(blobs.into_iter().map(|b| (sha256(&b), (b, HashMap::new()))).collect()))
         }
 
-        async fn has(&self, digest: &str) -> anyhow::Result<bool> {
-            Ok(self.contains_key(digest))
+        fn remove(&self, digest: &str) {
+            self.0.lock().unwrap().remove(digest);
+        }
+
+        fn labels(&self, digest: &str) -> HashMap<String, String> {
+            self.0.lock().unwrap()[digest].1.clone()
         }
     }
 
-    /// An image manifest with one layer, and its blobs by digest.
-    fn image(arch: &str) -> (Bytes, Vec<(String, Bytes)>) {
+    impl Content for Fake {
+        async fn get(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
+            Ok(self.0.lock().unwrap().get(digest).map(|(b, _)| b.clone()))
+        }
+
+        async fn has(&self, digest: &str) -> anyhow::Result<bool> {
+            Ok(self.0.lock().unwrap().contains_key(digest))
+        }
+
+        async fn put(&self, digest: &str, bytes: Bytes, labels: HashMap<String, String>) -> anyhow::Result<bool> {
+            let mut blobs = self.0.lock().unwrap();
+            if blobs.contains_key(digest) {
+                return Ok(false);
+            }
+            blobs.insert(digest.into(), (bytes, labels));
+            Ok(true)
+        }
+
+        async fn label(&self, digest: &str, labels: HashMap<String, String>) -> anyhow::Result<()> {
+            let mut blobs = self.0.lock().unwrap();
+            blobs.get_mut(digest).context("no such content")?.1.extend(labels);
+            Ok(())
+        }
+    }
+
+    /// An image manifest with one layer, and its config and layer.
+    fn image(arch: &str) -> (Bytes, [Bytes; 2]) {
         let layer = Bytes::from(format!("layer {arch}"));
         let config = Bytes::from(json(
             serde_json::json!({"os": "linux", "architecture": arch, "rootfs": {"type": "layers", "diff_ids": [sha256(&layer)]}}),
@@ -540,7 +642,7 @@ mod tests {
             "config": {"mediaType": OCI_CONFIG, "digest": sha256(&config), "size": config.len()},
             "layers": [{"mediaType": OCI_LAYER_TAR, "digest": sha256(&layer), "size": layer.len()}],
         })));
-        (manifest, vec![(sha256(&config), config), (sha256(&layer), layer)])
+        (manifest, [config, layer])
     }
 
     fn index_of(children: &[(&str, &Bytes)]) -> Bytes {
@@ -556,27 +658,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_local_image_holds_a_platform_only_with_its_manifest_config_and_layers() {
-        let (arm, arm_blobs) = image("arm64");
+    async fn what_a_local_image_holds_of_a_platform() {
+        let (arm, [config, layer]) = image("arm64");
         let (amd, _) = image("amd64");
         let index = index_of(&[("amd64", &amd), ("arm64", &arm)]);
         // The index, and the arm64 image alone: as after a pull for linux/arm64.
-        let mut store: HashMap<String, Bytes> = arm_blobs.into_iter().collect();
-        store.insert(sha256(&index), index.clone());
-        store.insert(sha256(&arm), arm.clone());
+        let store = Fake::with([index.clone(), arm.clone(), config, layer.clone()]);
         let top = descriptor(OCI_INDEX, &index);
-        let (arm64, amd64) = (Platform::parse("linux/arm64").unwrap(), Platform::parse("linux/amd64").unwrap());
-        assert!(holds(&store, &top, &arm64).await.unwrap());
-        assert!(!holds(&store, &top, &amd64).await.unwrap());
-        assert!(!holds(&store, &top, &Platform::parse("linux/s390x").unwrap()).await.unwrap());
-        // A single-platform image is its own manifest.
-        assert!(holds(&store, &descriptor(OCI_MANIFEST, &arm), &amd64).await.unwrap());
+        let platform = |p: &str| Platform::parse(p).unwrap();
+        assert_eq!(holds(&store, &top, &platform("linux/arm64")).await.unwrap(), Held::All);
+        assert_eq!(holds(&store, &top, &platform("linux/amd64")).await.unwrap(), Held::Part);
+        assert_eq!(holds(&store, &top, &platform("linux/s390x")).await.unwrap(), Held::Unnamed);
+        // A single-platform image is its own manifest, whatever the platform.
+        let single = descriptor(OCI_MANIFEST, &arm);
+        assert_eq!(holds(&store, &single, &platform("linux/amd64")).await.unwrap(), Held::All);
+        let garbled = Bytes::from_static(b"{");
+        let garbled_store = Fake::with([garbled.clone()]);
+        let garbled_top = descriptor(OCI_INDEX, &garbled);
+        assert_eq!(holds(&garbled_store, &garbled_top, &platform("linux/arm64")).await.unwrap(), Held::Unnamed);
 
-        let layer = serde_json::from_slice::<Manifest>(&arm).unwrap().layers[0].digest.clone();
-        store.remove(&layer);
-        assert!(!holds(&store, &top, &arm64).await.unwrap());
+        store.remove(&sha256(&layer));
+        assert_eq!(holds(&store, &top, &platform("linux/arm64")).await.unwrap(), Held::Part);
         store.remove(&sha256(&index));
-        assert!(!holds(&store, &top, &arm64).await.unwrap());
+        assert_eq!(holds(&store, &top, &platform("linux/arm64")).await.unwrap(), Held::Part);
+    }
+
+    #[tokio::test]
+    async fn if_stale_keeps_a_current_local_image_that_holds_the_platform() {
+        let local = "sha256:local";
+        let remote = |r: &str| match r {
+            "same" => Ok(Some(local.to_string())),
+            "absent" => Ok(None),
+            _ => Err(anyhow::anyhow!("unreachable")),
+        };
+        use {Held::*, Verdict::*};
+        // The registry's answer, what the store holds, whether the platform is the default: the verdict.
+        let cases = [
+            ("same", All, false, Keep),
+            ("same", All, true, Keep),
+            ("same", Part, true, Lacks),
+            ("same", Unnamed, true, Keep),
+            ("same", Unnamed, false, Lacks),
+            ("absent", All, false, Keep),
+            ("absent", Part, true, Lacks),
+            ("absent", Unnamed, true, Keep),
+            ("absent", Unnamed, false, Lacks),
+            ("down", All, false, Keep),
+            ("down", Part, true, Lacks),
+            ("down", Unnamed, true, Keep),
+            ("down", Unnamed, false, Lacks),
+        ];
+        for (answer, held, default, want) in cases {
+            let got = verdict(local, &remote(answer), default, async { Ok(held) }).await.unwrap();
+            assert_eq!(got, want, "{answer} {held:?} default={default}");
+        }
+        // Another digest settles it: the store is not asked.
+        for default in [false, true] {
+            let other = Ok(Some("sha256:other".to_string()));
+            let got = verdict(local, &other, default, async { bail!("asked") }).await.unwrap();
+            assert_eq!(got, Stale);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_index_labelled_for_one_platform_ends_up_referencing_every_child() {
+        let (arm, _) = image("arm64");
+        let (amd, _) = image("amd64");
+        let bytes = index_of(&[("amd64", &amd), ("arm64", &arm)]);
+        let (digest, index) = (sha256(&bytes), serde_json::from_slice::<Index>(&bytes).unwrap());
+        let fresh = Fake::default();
+        put_index(&fresh, &digest, bytes.clone(), &index).await.unwrap();
+        assert_eq!(fresh.labels(&digest), index_labels(&index));
+        // As 0.6.0 left it after a pull for linux/arm64: one label, numbered from the platforms pulled.
+        let local = Fake::default();
+        let earlier = HashMap::from([("containerd.io/gc.ref.content.m.0".to_string(), sha256(&arm))]);
+        assert!(local.put(&digest, bytes.clone(), earlier).await.unwrap());
+        put_index(&local, &digest, bytes, &index).await.unwrap();
+        assert_eq!(local.labels(&digest), index_labels(&index));
     }
 
     #[test]
