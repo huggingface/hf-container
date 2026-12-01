@@ -164,13 +164,15 @@ impl Registry {
     /// followed once, to the same scheme and without credentials.
     pub async fn manifest(&self, reference: &str) -> anyhow::Result<Option<Manifest>> {
         let url = self.url(&format!("/manifests/{reference}"));
-        let mut resp = self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT)).await?;
+        let get = || self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT));
+        let mut resp = retried("manifest fetch", get).await?;
         if resp.status().is_redirection() {
             let to = redirect(&url, &resp).context("manifest fetch: a redirect without a Location")?;
             if to.scheme() != reqwest::Url::parse(&url)?.scheme() {
                 bail!("manifest fetch: redirected from {} to {}", reqwest::Url::parse(&url)?.scheme(), to.scheme());
             }
-            resp = self.api.get(to).header(header::ACCEPT, MANIFEST_ACCEPT).send().await?;
+            let hop = || async { Ok(self.api.get(to.clone()).header(header::ACCEPT, MANIFEST_ACCEPT).send().await?) };
+            resp = retried("manifest fetch", hop).await?;
         }
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -245,11 +247,13 @@ impl Registry {
     /// `GET` of a blob, following the registry's redirect to a signed URL when it sends one.
     pub async fn download(&self, digest: &str) -> anyhow::Result<Response> {
         let url = self.url(&format!("/blobs/{digest}"));
-        let resp = self.send(|c| c.get(&url)).await?;
+        let resp = retried("blob download", || self.send(|c| c.get(&url))).await?;
         if !resp.status().is_redirection() {
             return check(resp, "blob download").await;
         }
-        check(self.download.get(redirect(&url, &resp)?).send().await?, "blob download").await
+        let to = redirect(&url, &resp)?;
+        let signed = || async { Ok(self.download.get(to.clone()).send().await?) };
+        check(retried("blob download", signed).await?, "blob download").await
     }
 
     /// A small blob (configs, attestations), checked against its digest.
@@ -324,6 +328,63 @@ impl Registry {
         let url = self.url(suffix);
         self.send(|c| c.request(method.clone(), &url).headers(headers.clone()).body(body.clone())).await
     }
+}
+
+/// Attempts at a `GET` that fails to connect, or that the registry answers 429 or 5xx.
+const ATTEMPTS: u32 = 4;
+/// The first wait between attempts, doubled each time, unless the registry sends `Retry-After`.
+const BACKOFF: Duration = Duration::from_millis(250);
+/// The longest `Retry-After` waited for: a registry asking for more gets its answer reported.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// `get`'s response, sent again with backoff while it fails to connect or gets a 429 or a 5xx: a
+/// copy reads 1 + N manifests and every blob from a registry that may rate-limit it. For `GET`s:
+/// a body already streaming is not retried.
+async fn retried<F, Fut>(what: &str, get: F) -> anyhow::Result<Response>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Response>>,
+{
+    let mut backoff = BACKOFF;
+    for attempt in 1..=ATTEMPTS {
+        let result = get().await;
+        let wait = match &result {
+            Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS || r.status().is_server_error() => {
+                match retry_after(r) {
+                    Some(d) if d > MAX_RETRY_AFTER => None,
+                    asked => Some(asked.unwrap_or(backoff)),
+                }
+            }
+            Err(e) if transient(e) => Some(backoff),
+            _ => None,
+        };
+        match wait {
+            Some(wait) if attempt < ATTEMPTS => {
+                let why = match &result {
+                    Ok(r) => r.status().to_string(),
+                    Err(e) => format!("{e:#}"),
+                };
+                tracing::warn!("{what}: {why}; retrying in {wait:?}");
+                tokio::time::sleep(wait).await;
+                backoff *= 2;
+            }
+            _ => return result,
+        }
+    }
+    unreachable!()
+}
+
+/// A `Retry-After` in seconds (the HTTP-date form is not used by registries).
+fn retry_after(resp: &Response) -> Option<Duration> {
+    let secs = resp.headers().get(header::RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+/// A request that failed to connect, timed out, or broke while being sent.
+fn transient(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<reqwest::Error>())
+        .any(|r| r.is_connect() || r.is_timeout() || r.is_request())
 }
 
 /// The absolute `Location` of a redirect from `url`.
@@ -531,6 +592,53 @@ mod tests {
         let registry = serve(Router::new().route(route, get(chunked))).await;
         let err = registry.manifest("v1").await.err().unwrap().to_string();
         assert_eq!(err, format!("manifest v1 is over {MAX_MANIFEST} bytes"));
+    }
+
+    #[tokio::test]
+    async fn manifest_and_blob_reads_are_retried_on_429_and_5xx() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Answers each of `statuses` in turn, then 200 with `{}`; counts what it was asked.
+        let flaky = |statuses: Vec<StatusCode>| {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            let route = get(move || {
+                let n = count.fetch_add(1, Ordering::Relaxed);
+                let status = statuses.get(n).copied();
+                async move {
+                    match status {
+                        Some(s) => (s, [(header::RETRY_AFTER, "0")], "busy").into_response(),
+                        None => "{}".into_response(),
+                    }
+                }
+            });
+            (route, asked)
+        };
+        let (manifests, asked_m) = flaky(vec![StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS]);
+        let (blobs, asked_b) = flaky(vec![StatusCode::BAD_GATEWAY]);
+        let (gone, asked_g) = flaky(vec![StatusCode::NOT_FOUND]);
+        let registry = serve(
+            Router::new()
+                .route("/v2/{ns}/{name}/manifests/v1", manifests)
+                .route("/v2/{ns}/{name}/manifests/gone", gone)
+                .route("/v2/{ns}/{name}/blobs/{digest}", blobs),
+        )
+        .await;
+        assert_eq!(registry.manifest("v1").await.unwrap().unwrap().bytes, &b"{}"[..]);
+        assert_eq!(asked_m.load(Ordering::Relaxed), 3);
+        assert_eq!(registry.fetch_blob(&sha256(b"{}")).await.unwrap(), &b"{}"[..]);
+        assert_eq!(asked_b.load(Ordering::Relaxed), 2);
+        assert!(registry.manifest("gone").await.unwrap().is_none());
+        assert_eq!(asked_g.load(Ordering::Relaxed), 1, "a 404 is an answer");
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_is_not_waited_for() {
+        let route = get(|| async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "3600")], "slow down") });
+        let registry = serve(Router::new().route("/v2/{ns}/{name}/manifests/v1", route)).await;
+        let fetched = tokio::time::timeout(Duration::from_secs(5), registry.manifest("v1")).await;
+        let err = fetched.expect("answered without waiting").err().unwrap().to_string();
+        assert_eq!(err, "manifest fetch: 429 Too Many Requests: slow down");
     }
 
     #[test]
