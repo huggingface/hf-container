@@ -248,3 +248,12 @@ def main() -> None:
         cli(prog_name="hf container")
     except Failed as e:
         sys.exit(e.code)
+
+
+def main_as_hf_image() -> None:
+    """`hf image`, the name before 0.7: says how to move to `hf container`, then runs it."""
+    click.echo(
+        "warning: hf image is now hf container: hf extensions remove image && hf extensions install hf-container",
+        err=True,
+    )
+    main()

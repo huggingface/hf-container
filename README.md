@@ -13,14 +13,19 @@ $ hf container untag cr.hf.co/acme/app:v2             # the tag; the image stays
 $ hf container delete cr.hf.co/acme/app@sha256:…      # an image no tag points to
 ```
 
-Images stay plain OCI: anything pushed with `hf container` pulls with `docker pull`, and `hf container pull`
-reads images pushed with `docker push`.
+Images stay plain OCI: anything pushed with `hf container` pulls with `docker pull`, and
+`hf container pull` reads images pushed with `docker push`.
 
 ## Install
 
 ```console
 $ hf extensions install hf-container
 ```
+
+`hf container` was `hf image` until 0.7. An `hf image` install keeps working, and once updated says
+how to move: `hf extensions remove image && hf extensions install hf-container`. The `HF_IMAGE_*`
+variables are now `HF_CONTAINER_*`, and the Xet caches start over in a new volume:
+`docker volume rm hf-image-cache` frees the old one.
 
 ## Why it is fast
 
@@ -56,8 +61,8 @@ source must be public, or on cr.hf.co: private images on other registries are no
 
 ## How it runs
 
-`hf container` is a small Python CLI that drives `docker`. The work runs in a helper container next to
-the Docker daemon: [`hf-container-helper`](helper) (Rust), with containerd's socket (except for `copy`)
+`hf container` is a small Python CLI that drives `docker`. The work runs in a helper container next
+to the Docker daemon: [`hf-container-helper`](helper) (Rust), with containerd's socket (except for `copy`)
 and a named volume for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
 The same path covers rootful and rootless Docker on Linux, and Docker in a macOS VM (tested with
 Docker Desktop and Lima).

@@ -253,3 +253,11 @@ def test_windows_is_refused():
     code = "import sys; from hf_container.cli import main; sys.platform = 'win32'; main()"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert (done.returncode, done.stderr) == (1, "error: hf container does not support Windows yet\n")
+
+
+def test_hf_image_says_to_move_then_runs():
+    code = "from hf_container.cli import main_as_hf_image; main_as_hf_image()"
+    done = subprocess.run([sys.executable, "-c", code, "--version"], capture_output=True, text=True)
+    assert done.returncode == 0
+    assert done.stderr.startswith("warning: hf image is now hf container: hf extensions remove image && ")
+    assert done.stdout.startswith("hf container, version ")

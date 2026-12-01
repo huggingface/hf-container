@@ -13,6 +13,8 @@ Repository = "https://github.com/huggingface/hf-container"
 # The hf CLI runs the console script named hf-<name> as `hf <name>`.
 [project.scripts]
 hf-container = "hf_container.cli:main"
+# Installs of `hf image`, the name before 0.7, update to this script.
+hf-image = "hf_container.cli:main_as_hf_image"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
