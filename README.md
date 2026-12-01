@@ -4,9 +4,9 @@ Fast build, push, pull and run of container images on the Hugging Face registry 
 an [`hf` CLI extension](https://huggingface.co/docs/huggingface_hub/guides/cli-extensions).
 
 ```console
-$ hf image build -t cr.hf.co/acme/app:v2 .       # your Dockerfile, your buildx
+$ hf image build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
 $ hf image push cr.hf.co/acme/app:v2              # an image already in your Docker store
-$ hf image copy busybox cr.hf.co/acme/busybox      # from any registry, without Docker's store
+$ hf image copy busybox cr.hf.co/acme/busybox     # from any registry, without Docker's store
 $ hf image pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
 $ hf image run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
 $ hf image untag cr.hf.co/acme/app:v2             # the tag; the image stays, by digest
