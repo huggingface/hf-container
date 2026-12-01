@@ -604,7 +604,11 @@ impl<'a> Ctx<'a> {
         let mut stream = self.source.read(&d.digest, d.size).await?;
         let mut up = self.uploader.file(&d.digest)?;
         while let Some(b) = stream.next().await {
-            let b = b?;
+            let b = match b {
+                Ok(b) => b,
+                // A body that breaks off is attempted again; an upload that failed already is not.
+                Err(e) => return Err(up.failure().await.unwrap_or(e)),
+            };
             if let Some(p) = progress {
                 p.add(b.len() as u64);
             }
@@ -719,8 +723,11 @@ async fn decode_into(
         anyhow::Ok(())
     };
     let (fed, drained) = tokio::join!(feed, drain);
-    fed?;
+    // The upload's error first: a body that breaks off is attempted again, a failed upload is not.
     drained?;
+    if let Err(e) = fed {
+        return Err(upload.failure().await.unwrap_or(e));
+    }
     let (digest, size) = decoder.await??;
     let done = upload.finish().await?;
     Ok((digest, size, done))

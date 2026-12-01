@@ -101,10 +101,15 @@ pub struct IndexRef {
     pub tags: Vec<String>,
 }
 
+/// Blob bodies travel over HTTP/1.1, a connection each. On one HTTP/2 connection, bodies left
+/// unread while their upload waits take up the connection's whole window, and a body still being
+/// read gets nothing, until a copy's stall check gives it up.
 pub struct Registry {
     /// No redirects: blob `GET`s are inspected before following.
     api: reqwest::Client,
-    /// Follows redirects to signed URLs (drops credentials across hosts).
+    /// [`Registry::api`] for a blob `GET`, whose body may come with the answer: HTTP/1.1 only.
+    blobs: reqwest::Client,
+    /// Follows redirects to signed URLs (drops credentials across hosts): HTTP/1.1 only.
     download: reqwest::Client,
     base: String,
     pub repo: String,
@@ -121,13 +126,18 @@ pub struct Registry {
 impl Registry {
     pub fn new(r: &ImageRef, hf_token: Option<String>, push: bool) -> anyhow::Result<Arc<Self>> {
         let api = Self::api_client()?;
-        let download =
-            reqwest::Client::builder().user_agent(USER_AGENT).connect_timeout(Duration::from_secs(15)).build()?;
+        let blobs = Self::api_builder().http1_only().build()?;
+        let download = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .http1_only()
+            .build()?;
         let base = r.base_url();
         let actions = if push { "pull,push" } else { "pull" };
         Ok(Arc::new(Self {
             tokens: Tokens::new(api.clone(), base.clone(), hf_token, r.gets_token()),
             api,
+            blobs,
             download,
             scope: format!("repository:{}:{actions}", r.repo),
             cas_tokens: Default::default(),
@@ -184,11 +194,14 @@ impl Registry {
 
     /// The client for registry and token requests: it follows no redirect, so no credential does.
     pub(crate) fn api_client() -> reqwest::Result<reqwest::Client> {
+        Self::api_builder().build()
+    }
+
+    fn api_builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(15))
-            .build()
     }
 
     fn url(&self, suffix: &str) -> String {
@@ -197,8 +210,17 @@ impl Registry {
 
     /// Sends with the repo token; a 401 refreshes the token once.
     async fn send(&self, build: impl Fn(&reqwest::Client) -> RequestBuilder) -> anyhow::Result<Response> {
+        self.send_on(&self.api, build).await
+    }
+
+    /// [`Registry::send`] on `client`.
+    async fn send_on(
+        &self,
+        client: &reqwest::Client,
+        build: impl Fn(&reqwest::Client) -> RequestBuilder,
+    ) -> anyhow::Result<Response> {
         for attempt in 0..2 {
-            let mut req = build(&self.api);
+            let mut req = build(client);
             if let Some(t) = self.tokens.token(&self.scope).await? {
                 req = req.bearer_auth(t);
             }
@@ -311,7 +333,7 @@ impl Registry {
     /// `GET` of a blob, following the registry's redirect to a signed URL when it sends one.
     pub async fn download(&self, digest: &str) -> anyhow::Result<Response> {
         let url = self.url(&format!("/blobs/{digest}"));
-        let resp = retried("blob download", ATTEMPTS, || self.send(|c| c.get(&url))).await?;
+        let resp = retried("blob download", ATTEMPTS, || self.send_on(&self.blobs, |c| c.get(&url))).await?;
         if !resp.status().is_redirection() {
             return self.checked(resp, "blob download").await;
         }

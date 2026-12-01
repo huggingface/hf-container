@@ -2,10 +2,12 @@
 //!
 //! Each file upload runs in a detached task fed through a channel, so a dropped request (the local
 //! gateway serves BuildKit) never cancels a xet-core future: its shard-cache lock is not
-//! cancel-safe. A file dropped before its end is finished all the same, and never registered: xet-core
-//! keeps no file half done (its debug builds check at commit), and a new attempt at the same bytes
-//! deduplicates against what it sent. Downloads skip xet-core's chunk cache unless `HF_IMAGE_CHUNK_CACHE_BYTES` sizes it:
-//! it makes re-pulls of rebuilt layers cheaper, but a cold pull writes every layer twice.
+//! cancel-safe. A file dropped before its end is finished all the same, as the bytes it got: the
+//! registry never hears of it, and a new attempt at the same bytes deduplicates against what it sent.
+//! Left unfinished, it would trip an assert of xet-core's debug builds at commit.
+//!
+//! Downloads skip xet-core's chunk cache unless `HF_IMAGE_CHUNK_CACHE_BYTES` sizes it: it makes
+//! re-pulls of rebuilt layers cheaper, but a cold pull writes every layer twice.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,7 +147,8 @@ pub struct Uploader {
 
 impl Uploader {
     /// Starts uploading one file; bytes go through [`FileUpload::write`]. Its size is not given up
-    /// front: xet-core's progress would then wait at commit for the rest of a file dropped halfway.
+    /// front: a file dropped halfway would then fall short of it, which xet-core's debug builds
+    /// assert against at commit.
     pub fn file(&self, name: &str) -> anyhow::Result<FileUpload> {
         let (_, mut cleaner) = self
             .session
@@ -217,6 +220,17 @@ impl FileUpload {
     pub async fn finish(self) -> anyhow::Result<Uploaded> {
         let _ = self.tx.send(Msg::Done).await;
         self.join.await.context("upload task panicked")?
+    }
+
+    /// The upload's own error, when it has failed already; a live upload is dropped.
+    pub async fn failure(self) -> Option<anyhow::Error> {
+        if !self.tx.is_closed() {
+            return None;
+        }
+        match self.join.await {
+            Ok(r) => r.err(),
+            Err(e) => Some(anyhow::Error::new(e).context("upload task panicked")),
+        }
     }
 }
 
