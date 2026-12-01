@@ -510,13 +510,14 @@ impl<'a> Ctx<'a> {
         self.once(&d.digest, || async {
             let progress = layer.then(|| self.moved.layer(&d.digest, d.size));
             let _transfer = self.transfers.acquire().await?;
-            if self.registry.blob(&d.digest).await?.is_some() {
+            if let Some(existing) = self.registry.blob(&d.digest).await? {
                 if let Some(p) = &progress {
                     p.state("exists");
                     self.moved.add(d.size);
                     self.totals.lock().await.existing += d.size;
                 }
-                return Ok(d.size);
+                // The registry's size, not the source's unread descriptor: a converted manifest says it.
+                return existing.size.with_context(|| format!("the registry gave no size for blob {}", d.digest));
             }
             let mut stream = self.source.read(&d.digest, d.size).await?;
             let mut up = self.uploader.file(&d.digest, Some(d.size))?;
@@ -867,24 +868,36 @@ mod tests {
 
     type Registered = Arc<std::sync::Mutex<Vec<String>>>;
 
-    /// A loopback destination registry whose Xet storage is in memory; its image (`acme/app:v1`), the
-    /// manifests put to it: (reference, content type, bytes), and the digests registered.
-    async fn destination() -> (ImageRef, Puts, Registered) {
+    /// A loopback destination registry storing its Xet data in its own temporary directory.
+    struct Destination {
+        /// `acme/app:v1`.
+        image: ImageRef,
+        /// (reference, content type, bytes) of each manifest put.
+        puts: Puts,
+        /// The digests registered.
+        registered: Registered,
+        _cas: tempfile::TempDir,
+    }
+
+    async fn destination() -> Destination {
+        destination_with(&[]).await
+    }
+
+    /// A destination that has the blobs `has` lists, by digest and size.
+    async fn destination_with(has: &[(String, usize)]) -> Destination {
         use axum::Router;
         use axum::extract::Path;
         use axum::http::{HeaderMap, StatusCode, header};
-        use axum::routing::{get, head, post, put};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post, put};
 
-        // The `memory://` CAS still writes shards under the Xet cache: keep them out of ~/.cache.
-        static CACHE: std::sync::Once = std::sync::Once::new();
-        CACHE.call_once(|| {
-            let dir = std::env::temp_dir().join("hf-image-helper-tests");
-            // SAFETY: set once, before the first Xet context reads it.
-            unsafe { std::env::set_var("HF_XET_CACHE", dir) };
-        });
+        // A `local://` CAS keeps everything under its path: nothing in ~/.cache, no environment.
+        let cas = tempfile::tempdir().unwrap();
+        let cas_url = format!("local://{}", cas.path().display());
         let puts = Puts::default();
         let log = puts.clone();
-        let token = || async { axum::Json(json!({ "casUrl": "memory://", "accessToken": "t", "exp": 4102444800u64 })) };
+        let token =
+            move || async move { axum::Json(json!({ "casUrl": cas_url, "accessToken": "t", "exp": 4102444800u64 })) };
         let registered = Registered::default();
         let seen = registered.clone();
         let register = move |axum::Json(body): axum::Json<serde_json::Value>| async move {
@@ -897,16 +910,28 @@ mod tests {
             log.lock().unwrap().push((reference, content_type.to_string(), body));
             StatusCode::CREATED
         };
+        // A `GET` route answers `HEAD` with its Content-Length and no body.
+        let has: HashMap<String, usize> = has.iter().cloned().collect();
+        let blob = move |Path((_, _, digest)): Path<(String, String, String)>| {
+            let size = has.get(&digest).copied();
+            async move {
+                match size {
+                    Some(n) => vec![0u8; n].into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        };
         let app = Router::new()
             .route("/v2/", get(|| async { StatusCode::OK }))
             .route("/v2/{ns}/{name}/_hf/xet-token", get(token))
             .route("/v2/{ns}/{name}/_hf/blobs", post(register))
-            .route("/v2/{ns}/{name}/blobs/{digest}", head(|| async { StatusCode::NOT_FOUND }))
+            .route("/v2/{ns}/{name}/blobs/{digest}", get(blob))
             .route("/v2/{ns}/{name}/manifests/{reference}", put(manifest));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (ImageRef::parse(&format!("{addr}/acme/app:v1")).unwrap(), puts, registered)
+        let image = ImageRef::parse(&format!("{addr}/acme/app:v1")).unwrap();
+        Destination { image, puts, registered, _cas: cas }
     }
 
     fn gzip(data: &[u8], mtime: u32) -> Vec<u8> {
@@ -948,10 +973,10 @@ mod tests {
         let (_, diff) = gzipped(&mut s);
         let index = s.blobs[&s.top.1].clone();
         let (remote, _) = serve(s).await;
-        let (dst, puts, _) = destination().await;
+        let dst = destination().await;
 
-        push(&copy(&dst, &remote, false)).await.unwrap();
-        let puts = std::mem::take(&mut *puts.lock().unwrap());
+        push(&copy(&dst.image, &remote, false)).await.unwrap();
+        let puts = std::mem::take(&mut *dst.puts.lock().unwrap());
         let [(child, child_type, image), (tag, top_type, top)] = &puts[..] else { panic!("{puts:?}") };
         assert_eq!((child_type.as_str(), tag.as_str(), top_type.as_str()), (oci::OCI_MANIFEST, "v1", oci::OCI_INDEX));
         let image: serde_json::Value = serde_json::from_slice(image).unwrap();
@@ -962,10 +987,10 @@ mod tests {
         let top: serde_json::Value = serde_json::from_slice(top).unwrap();
         assert_eq!(top["manifests"][0]["digest"], json!(child));
 
-        let (dst, puts, _) = destination().await;
-        let digest = push(&copy(&dst, &remote, true)).await.unwrap();
+        let dst = destination().await;
+        let digest = push(&copy(&dst.image, &remote, true)).await.unwrap();
         assert_eq!(digest, sha256(&index));
-        let puts = puts.lock().unwrap();
+        let puts = dst.puts.lock().unwrap();
         // The document's type, not the `application/json` the source answered with.
         assert_eq!(puts.last().unwrap(), &("v1".to_string(), oci::OCI_INDEX.to_string(), index));
     }
@@ -980,10 +1005,10 @@ mod tests {
         tampered[4] ^= 1;
         s.blobs.insert(layer.clone(), tampered.into());
         let (remote, _) = serve(s).await;
-        let (dst, puts, _) = destination().await;
-        let err = push(&copy(&dst, &remote, false)).await.unwrap_err();
+        let dst = destination().await;
+        let err = push(&copy(&dst.image, &remote, false)).await.unwrap_err();
         assert_eq!(format!("{err:#}"), format!("blob {layer} does not match its digest"));
-        assert!(puts.lock().unwrap().is_empty());
+        assert!(dst.puts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1023,10 +1048,10 @@ mod tests {
         assert_eq!(read(5).await, short);
     }
 
-    /// Converts `source` into a loopback destination.
-    async fn convert(source: &dyn Source) -> anyhow::Result<Plan> {
-        let (dst, _, _) = destination().await;
-        let registry = Registry::new(&dst, None, true)?;
+    /// Converts `source` into a loopback destination that has the blobs `has` lists.
+    async fn convert(source: &dyn Source, has: &[(String, usize)]) -> anyhow::Result<Plan> {
+        let dst = destination_with(has).await;
+        let registry = Registry::new(&dst.image, None, true)?;
         let uploader = Xet::new(registry.clone())?.uploader().await?;
         let moved = Bar::default();
         Ctx::new(source, &registry, &uploader, &moved).convert().await
@@ -1049,10 +1074,10 @@ mod tests {
         let nested = nest(&mut s);
         // A local store that lacks it pushes the rest, as before.
         s.top.0 = oci::OCI_INDEX.into();
-        assert_eq!(convert(&s).await.unwrap().children.len(), 1);
+        assert_eq!(convert(&s, &[]).await.unwrap().children.len(), 1);
         let digest = s.add(nested);
         let (remote, _) = serve(s).await;
-        let err = convert(&remote).await.err().unwrap();
+        let err = convert(&remote, &[]).await.err().unwrap();
         assert_eq!(err.to_string(), format!("manifest {digest} is an index: nested indexes are not supported"));
     }
 
@@ -1072,15 +1097,15 @@ mod tests {
         s.top.1 = s.add(serde_json::to_vec(&index).unwrap());
         let config = image_config(&s);
         let (remote, _) = serve(s).await;
-        let (dst, puts, registered) = destination().await;
-        push(&copy(&dst, &remote, false)).await.unwrap();
-        let mut registered = registered.lock().unwrap().clone();
+        let dst = destination().await;
+        push(&copy(&dst.image, &remote, false)).await.unwrap();
+        let mut registered = dst.registered.lock().unwrap().clone();
         registered.sort();
         let mut expected = vec![config, diff];
         expected.sort();
         assert_eq!(registered, expected);
         // Both image manifests, then the index.
-        assert_eq!(puts.lock().unwrap().len(), 3);
+        assert_eq!(dst.puts.lock().unwrap().len(), 3);
     }
 
     /// The config digest of `s`'s first image manifest.
@@ -1089,6 +1114,21 @@ mod tests {
         let image: serde_json::Value =
             serde_json::from_slice(&s.blobs[index["manifests"][0]["digest"].as_str().unwrap()]).unwrap();
         image["config"]["digest"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_the_registry_has_keeps_the_registry_size() {
+        let mut s = Fake::default();
+        let config = serde_json::to_vec(&json!({ "rootfs": { "diff_ids": [sha256(b"x")] } })).unwrap();
+        let config_len = config.len();
+        let data = sha256(b"ab");
+        let image = json!({ "schemaVersion": 2, "mediaType": oci::OCI_MANIFEST,
+            "config": desc(oci::OCI_CONFIG, &s.add(config), config_len),
+            "layers": [desc("application/vnd.example.data", &data, 999)] });
+        s.top = (oci::OCI_MANIFEST.into(), s.add(serde_json::to_vec(&image).unwrap()));
+        let plan = convert(&s, &[(data, 2)]).await.unwrap();
+        let converted: serde_json::Value = serde_json::from_slice(&plan.top).unwrap();
+        assert_eq!(converted["layers"][0]["size"], 2);
     }
 
     #[tokio::test]

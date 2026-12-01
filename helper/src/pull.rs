@@ -55,7 +55,8 @@ pub async fn pull(opts: PullOpts) -> anyhow::Result<String> {
         && let Target::Store(cd) = &opts.target
     {
         let reference = opts.image.reference();
-        let (local, remote) = tokio::join!(cd.image(&name), registry.manifest(&reference));
+        // One attempt: the local image is the fallback, so `run` doesn't wait on retries.
+        let (local, remote) = tokio::join!(cd.image(&name), registry.manifest_once(&reference));
         if let Some(local) = local? {
             let current = match remote {
                 Ok(Some(r)) => r.digest == local.digest,

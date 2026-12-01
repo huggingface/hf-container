@@ -83,7 +83,7 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
 
 | Variable | Default | |
 |---|---|---|
-| `HF_IMAGE_CONCURRENCY` | 6 | layers transferred at once |
+| `HF_IMAGE_CONCURRENCY` | 6 | blobs transferred at once, across an image's platforms; also manifests fetched and put at once |
 | `HF_IMAGE_CHUNK_CACHE_BYTES` | 0 (off) | Xet chunk cache for pulls, in bytes: re-pulls of rebuilt layers get cheaper, cold pulls slower |
 | `HF_IMAGE_CACHE_VOLUME` | `hf-image-cache` | named volume for the helper's Xet caches |
 | `HF_IMAGE_HELPER_IMAGE` | pinned for each version | the helper image |

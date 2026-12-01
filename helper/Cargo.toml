@@ -34,6 +34,9 @@ xet-data = "1"
 xet-runtime = "1"
 zstd = "0.14"
 
+[dev-dependencies]
+tempfile = "3"
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

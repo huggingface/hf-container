@@ -163,16 +163,25 @@ impl Registry {
     /// A manifest, at most [`MAX_MANIFEST`] bytes. A redirect (registry.k8s.io's to its storage) is
     /// followed once, to the same scheme and without credentials.
     pub async fn manifest(&self, reference: &str) -> anyhow::Result<Option<Manifest>> {
+        self.fetch_manifest(reference, ATTEMPTS).await
+    }
+
+    /// [`Registry::manifest`] in one attempt: for a check that has a fallback (`run`'s staleness).
+    pub async fn manifest_once(&self, reference: &str) -> anyhow::Result<Option<Manifest>> {
+        self.fetch_manifest(reference, 1).await
+    }
+
+    async fn fetch_manifest(&self, reference: &str, attempts: u32) -> anyhow::Result<Option<Manifest>> {
         let url = self.url(&format!("/manifests/{reference}"));
         let get = || self.send(|c| c.get(&url).header(header::ACCEPT, MANIFEST_ACCEPT));
-        let mut resp = retried("manifest fetch", get).await?;
+        let mut resp = retried("manifest fetch", attempts, get).await?;
         if resp.status().is_redirection() {
             let to = redirect(&url, &resp).context("manifest fetch: a redirect without a Location")?;
             if to.scheme() != reqwest::Url::parse(&url)?.scheme() {
                 bail!("manifest fetch: redirected from {} to {}", reqwest::Url::parse(&url)?.scheme(), to.scheme());
             }
             let hop = || async { Ok(self.api.get(to.clone()).header(header::ACCEPT, MANIFEST_ACCEPT).send().await?) };
-            resp = retried("manifest fetch", hop).await?;
+            resp = retried("manifest fetch", attempts, hop).await?;
         }
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -247,13 +256,13 @@ impl Registry {
     /// `GET` of a blob, following the registry's redirect to a signed URL when it sends one.
     pub async fn download(&self, digest: &str) -> anyhow::Result<Response> {
         let url = self.url(&format!("/blobs/{digest}"));
-        let resp = retried("blob download", || self.send(|c| c.get(&url))).await?;
+        let resp = retried("blob download", ATTEMPTS, || self.send(|c| c.get(&url))).await?;
         if !resp.status().is_redirection() {
             return check(resp, "blob download").await;
         }
         let to = redirect(&url, &resp)?;
         let signed = || async { Ok(self.download.get(to.clone()).send().await?) };
-        check(retried("blob download", signed).await?, "blob download").await
+        check(retried("blob download", ATTEMPTS, signed).await?, "blob download").await
     }
 
     /// A small blob (configs, attestations), checked against its digest.
@@ -340,13 +349,13 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// `get`'s response, sent again with backoff while it fails to connect or gets a 429 or a 5xx: a
 /// copy reads 1 + N manifests and every blob from a registry that may rate-limit it. For `GET`s:
 /// a body already streaming is not retried.
-async fn retried<F, Fut>(what: &str, get: F) -> anyhow::Result<Response>
+async fn retried<F, Fut>(what: &str, attempts: u32, get: F) -> anyhow::Result<Response>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<Response>>,
 {
     let mut backoff = BACKOFF;
-    for attempt in 1..=ATTEMPTS {
+    for attempt in 1..=attempts {
         let result = get().await;
         let wait = match &result {
             Ok(r) if r.status() == StatusCode::TOO_MANY_REQUESTS || r.status().is_server_error() => {
@@ -359,10 +368,10 @@ where
             _ => None,
         };
         match wait {
-            Some(wait) if attempt < ATTEMPTS => {
+            Some(wait) if attempt < attempts => {
                 let why = match &result {
                     Ok(r) => r.status().to_string(),
-                    Err(e) => format!("{e:#}"),
+                    Err(e) => without_url(e),
                 };
                 tracing::warn!("{what}: {why}; retrying in {wait:?}");
                 tokio::time::sleep(wait).await;
@@ -372,6 +381,20 @@ where
         }
     }
     unreachable!()
+}
+
+/// A transient error, described without its URL: a blob's can be signed.
+fn without_url(e: &anyhow::Error) -> String {
+    let Some(r) = e.chain().find_map(|c| c.downcast_ref::<reqwest::Error>()) else { return format!("{e:#}") };
+    let kind = match () {
+        _ if r.is_connect() => "connection failed",
+        _ if r.is_timeout() => "timed out",
+        _ => "request failed",
+    };
+    match std::error::Error::source(r) {
+        Some(cause) => format!("{kind}: {cause}"),
+        None => kind.to_string(),
+    }
 }
 
 /// A `Retry-After` in seconds (the HTTP-date form is not used by registries).
@@ -630,6 +653,33 @@ mod tests {
         assert_eq!(asked_b.load(Ordering::Relaxed), 2);
         assert!(registry.manifest("gone").await.unwrap().is_none());
         assert_eq!(asked_g.load(Ordering::Relaxed), 1, "a 404 is an answer");
+    }
+
+    #[tokio::test]
+    async fn a_retried_error_is_logged_without_its_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = listener.local_addr().unwrap();
+        drop(listener);
+        let err = reqwest::get(format!("http://{closed}/blob?signature=s3cr3t")).await.unwrap_err();
+        let err = anyhow::Error::from(err).context("registry request failed");
+        assert!(transient(&err));
+        assert!(format!("{err:#}").contains("s3cr3t"), "reqwest prints it");
+        let logged = without_url(&err);
+        assert!(logged.starts_with("connection failed") && !logged.contains("s3cr3t"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn a_staleness_check_is_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let busy = get(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            async { StatusCode::SERVICE_UNAVAILABLE }
+        });
+        let registry = serve(Router::new().route("/v2/{ns}/{name}/manifests/v1", busy)).await;
+        assert!(registry.manifest_once("v1").await.is_err());
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
