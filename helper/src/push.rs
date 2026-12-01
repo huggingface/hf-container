@@ -5,6 +5,7 @@
 //! the daemon's store, an OCI layout, or another registry (`hf image copy`).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,11 +17,11 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc};
 
 use crate::containerd::{Containerd, Store};
 use crate::oci::{self, Compression, Descriptor, Index, Manifest, diff_ids, is_index, sha256};
-use crate::progress::{self, Bar, Layer};
+use crate::progress::{self, Bar};
 use crate::reference::ImageRef;
 use crate::registry::{Registration, Registry};
 use crate::util;
@@ -46,18 +47,29 @@ pub enum Origin {
 /// Where the image to push is read from.
 #[async_trait]
 pub trait Source: Send + Sync {
-    /// The media type and digest of the image's top manifest.
-    async fn top(&self) -> anyhow::Result<(String, String)>;
+    /// The image's top manifest: its media type, digest and bytes.
+    async fn top(&self) -> anyhow::Result<(String, String, Bytes)>;
     /// A manifest, checked against its digest. A local store returns `None` for one it lacks (it
     /// holds the platforms that were pulled); a registry fails instead.
     async fn manifest(&self, digest: &str) -> anyhow::Result<Option<Bytes>>;
-    /// A blob's bytes, `size` of them by its descriptor. A remote source checks the digest and size
-    /// as the stream ends: consumers must read it to its end, errors included.
-    async fn read(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>>;
+    /// A blob's bytes as the source has them, unchecked: read them with [`Source::read`].
+    async fn open(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>>;
+    /// A blob's bytes, `size` of them by its descriptor, checked as they stream: the stream fails
+    /// once over `size`, and at its end unless they match. Consumers read it to its end.
+    async fn read(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
+        Ok(verified(digest, size, self.open(digest, size).await?).boxed())
+    }
+    /// A blob read into memory (a config): at most [`MAX_IN_MEMORY`] bytes.
     async fn read_all(&self, digest: &str, size: u64) -> anyhow::Result<Bytes> {
+        if size > MAX_IN_MEMORY {
+            bail!("blob {digest} is {size} bytes, over the {MAX_IN_MEMORY} read into memory");
+        }
         collect(self.read(digest, size).await?).await
     }
 }
+
+/// The largest blob read into memory: image configs are kilobytes.
+const MAX_IN_MEMORY: u64 = 64 << 20;
 
 /// A stream's bytes.
 async fn collect(mut s: BoxStream<'static, anyhow::Result<Bytes>>) -> anyhow::Result<Bytes> {
@@ -75,9 +87,10 @@ struct LocalImage {
 
 #[async_trait]
 impl Source for LocalImage {
-    async fn top(&self) -> anyhow::Result<(String, String)> {
+    async fn top(&self) -> anyhow::Result<(String, String, Bytes)> {
         let d = self.cd.image(&self.name).await?.with_context(|| format!("no local image {}", self.name))?;
-        Ok((d.media_type, d.digest))
+        let bytes = self.manifest(&d.digest).await?.with_context(|| format!("manifest {} is missing", d.digest))?;
+        Ok((d.media_type, d.digest, bytes))
     }
     async fn manifest(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
         if self.cd.info(digest).await?.is_none() {
@@ -85,7 +98,7 @@ impl Source for LocalImage {
         }
         checked(digest, collect(self.cd.read(digest).await?.boxed()).await?).map(Some)
     }
-    async fn read(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
+    async fn open(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         Ok(self.cd.read(digest).await?.boxed())
     }
 }
@@ -102,10 +115,11 @@ impl Layout {
 
 #[async_trait]
 impl Source for Layout {
-    async fn top(&self) -> anyhow::Result<(String, String)> {
+    async fn top(&self) -> anyhow::Result<(String, String, Bytes)> {
         let index: Index = serde_json::from_slice(&tokio::fs::read(self.dir.join("index.json")).await?)?;
         let d = index.manifests.first().context("empty OCI layout")?;
-        Ok((d.media_type.clone(), d.digest.clone()))
+        let bytes = self.manifest(&d.digest).await?.with_context(|| format!("manifest {} is missing", d.digest))?;
+        Ok((d.media_type.clone(), d.digest.clone(), bytes))
     }
     async fn manifest(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
         if !tokio::fs::try_exists(self.path(digest)).await? {
@@ -115,7 +129,7 @@ impl Source for Layout {
         let bytes = tokio::fs::read(&path).await.with_context(|| format!("manifest {digest} at {}", path.display()))?;
         checked(digest, bytes.into()).map(Some)
     }
-    async fn read(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
+    async fn open(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         let f = tokio::fs::File::open(self.path(digest)).await.with_context(|| format!("blob {digest} is missing"))?;
         let s = tokio_util_stream(f);
         Ok(s.boxed())
@@ -128,41 +142,33 @@ impl Source for Layout {
 struct Remote {
     image: ImageRef,
     registry: Arc<Registry>,
-    /// The top manifest, read once (registries such as Docker Hub count manifest reads).
-    top: Mutex<Option<(String, Bytes)>>,
 }
 
 impl Remote {
     /// `hf_token` reaches only the registries `Tokens` gives it to.
     fn new(image: &ImageRef, hf_token: Option<String>) -> anyhow::Result<Self> {
-        Ok(Self { image: image.clone(), registry: Registry::new(image, hf_token, false)?, top: Mutex::new(None) })
+        Ok(Self { image: image.clone(), registry: Registry::new(image, hf_token, false)? })
     }
 }
 
 #[async_trait]
 impl Source for Remote {
-    async fn top(&self) -> anyhow::Result<(String, String)> {
+    async fn top(&self) -> anyhow::Result<(String, String, Bytes)> {
         let m = self.registry.manifest(&self.image.reference()).await?;
         let m = m.with_context(|| format!("{} not found", self.image))?;
-        *self.top.lock().await = Some((m.digest.clone(), m.bytes.clone()));
-        Ok((document_type(&m.media_type, &m.bytes), m.digest))
+        Ok((document_type(&m.media_type, &m.bytes), m.digest, m.bytes))
     }
     async fn manifest(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
-        if let Some((top, bytes)) = &*self.top.lock().await
-            && top == digest
-        {
-            return Ok(Some(bytes.clone()));
-        }
         // A manifest the image lists and its registry lacks is an error, not a platform to skip.
         let m = self.registry.manifest(digest).await?;
         Ok(Some(m.with_context(|| format!("manifest {digest} of {} not found", self.image))?.bytes))
     }
-    async fn read(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
+    async fn open(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         let resp = self.registry.download(digest).await?;
-        if let Some(n) = resp.content_length().filter(|n| *n > size) {
-            bail!("blob {digest} is {n} bytes by its Content-Length, over its {size}");
+        if let Some(n) = resp.content_length().filter(|n| *n != size) {
+            bail!("blob {digest} is {n} bytes by its Content-Length, not {size}");
         }
-        Ok(verified(digest, size, resp.bytes_stream().map_err(anyhow::Error::from)).boxed())
+        Ok(resp.bytes_stream().map_err(anyhow::Error::from).boxed())
     }
 }
 
@@ -252,9 +258,10 @@ pub async fn push(opts: &PushOpts) -> anyhow::Result<String> {
     progress::image(&opts.image.tagged(), "up");
     let moved = Bar::default();
     let meter = moved.meter();
-    let totals = Mutex::new(Totals::default());
-    let ctx = Ctx { source: source.as_ref(), registry: &registry, uploader: &uploader, totals: &totals, moved: &moved };
-    let plan = match if opts.preserve_digests { ctx.preserve().await } else { ctx.convert().await } {
+    let ctx = Ctx::new(source.as_ref(), &registry, &uploader, &moved);
+    let planned = if opts.preserve_digests { ctx.preserve().await } else { ctx.convert().await };
+    let totals = ctx.totals.into_inner();
+    let plan = match planned {
         Ok(plan) => {
             progress::status("Finishing the upload");
             uploader.finalize().await.map(|sent| (plan, sent))
@@ -262,12 +269,19 @@ pub async fn push(opts: &PushOpts) -> anyhow::Result<String> {
         Err(e) => Err(e),
     };
     let read = meter.finish().await;
-    let upload_secs = read.first.map_or(0.0, |f| f.elapsed().as_secs_f64());
+    // From a registry, bytes are uploaded as they are downloaded: the window times the download.
+    let upload_secs = match opts.from {
+        Origin::Registry(_) => 0.0,
+        _ => read.first.map_or(0.0, |f| f.elapsed().as_secs_f64()),
+    };
     let (plan, sent) = plan?;
-    let totals = totals.into_inner();
+    progress::status("Registering the blobs");
     registry.register(&totals.registrations).await?;
-    for (digest, media_type, bytes) in &plan.children {
-        registry.put_manifest(digest, bytes, media_type).await?;
+    progress::status("Putting the manifests");
+    // Image manifests, then the attestations that point at them, then the top one by tag.
+    for manifests in [&plan.children, &plan.attestations] {
+        let puts = manifests.iter().map(|(digest, media_type, bytes)| registry.put_manifest(digest, bytes, media_type));
+        futures::stream::iter(puts).buffer_unordered(util::concurrency()).try_collect::<Vec<_>>().await?;
     }
     let digest = registry.put_manifest(&opts.image.tag_or_latest(), &plan.top, &plan.top_type).await?;
     progress::summary(serde_json::json!({
@@ -287,30 +301,30 @@ fn attestation(d: &Descriptor) -> bool {
     d.annotations.as_ref().is_some_and(|a| a.get("vnd.docker.reference.type").is_some())
 }
 
-/// Manifests to put once blobs are registered: children by digest, then the top one by tag.
+/// (digest, media type, bytes) of a manifest.
+type Doc = (String, String, Bytes);
+
+/// Manifests to put once blobs are registered: image manifests by digest, then attestations, then
+/// the top one by tag.
 struct Plan {
-    /// (digest, media type, bytes)
-    children: Vec<(String, String, Bytes)>,
+    children: Vec<Doc>,
+    attestations: Vec<Doc>,
     top_type: String,
     top: Bytes,
 }
 
 impl Plan {
-    /// The image's manifests as stored, image manifests before attestations, and the blobs they
-    /// reference, each once.
+    /// The image's manifests as stored, and the blobs they reference, each once.
     async fn verbatim(source: &dyn Source) -> anyhow::Result<(Self, Vec<Descriptor>)> {
-        let (top_type, top_digest) = source.top().await?;
-        let top = source.manifest(&top_digest).await?.with_context(|| format!("manifest {top_digest} is missing"))?;
-        let mut children = Vec::new();
+        let (top_type, _, top) = source.top().await?;
+        let (mut children, mut attestations) = (Vec::new(), Vec::new());
         if is_index(&top_type) {
             let index: Index = serde_json::from_slice(&top).context("invalid image index")?;
-            let mut descs = index.manifests;
-            descs.sort_by_key(attestation);
-            for d in descs {
-                if is_index(&d.media_type) {
-                    bail!("manifest {} is an index: nested indexes are not supported", d.digest);
-                }
-                let Some(bytes) = source.manifest(&d.digest).await? else {
+            if let Some(d) = index.manifests.iter().find(|d| is_index(&d.media_type)) {
+                bail!("manifest {} is an index: nested indexes are not supported", d.digest);
+            }
+            for (d, bytes) in manifests(source, &index.manifests).await? {
+                let Some(bytes) = bytes else {
                     let platform = d.platform.as_ref().map(|p| format!(" ({}/{})", p.os, p.architecture));
                     bail!(
                         "cannot preserve digests: manifest {}{} of the index is missing locally; pull every platform \
@@ -319,10 +333,14 @@ impl Plan {
                         platform.unwrap_or_default(),
                     );
                 };
-                children.push((d.digest, d.media_type, bytes));
+                let into = if attestation(d) { &mut attestations } else { &mut children };
+                into.push((d.digest.clone(), d.media_type.clone(), bytes));
             }
         }
-        let docs = if is_index(&top_type) { children.iter().map(|(_, _, b)| b).collect() } else { vec![&top] };
+        let docs: Vec<_> = match is_index(&top_type) {
+            true => children.iter().chain(&attestations).map(|(_, _, b)| b).collect(),
+            false => vec![&top],
+        };
         let (mut seen, mut blobs) = (HashSet::new(), Vec::new());
         for bytes in docs {
             let m: Manifest = serde_json::from_slice(bytes).context("invalid manifest")?;
@@ -332,7 +350,7 @@ impl Plan {
                 }
             }
         }
-        Ok((Self { children, top_type, top }, blobs))
+        Ok((Self { children, attestations, top_type, top }, blobs))
     }
 
     /// `original` when `converted` is the same JSON document, so a no-op conversion keeps the digest.
@@ -345,81 +363,116 @@ impl Plan {
     }
 }
 
+/// The manifests an index lists, fetched concurrently, in order; `None` for one the source lacks.
+async fn manifests<'d>(
+    source: &dyn Source,
+    descs: &'d [Descriptor],
+) -> anyhow::Result<Vec<(&'d Descriptor, Option<Bytes>)>> {
+    let fetches = descs.iter().map(|d| async move { anyhow::Ok((d, source.manifest(&d.digest).await?)) });
+    futures::stream::iter(fetches).buffered(util::concurrency()).try_collect().await
+}
+
 struct Ctx<'a> {
     source: &'a dyn Source,
     registry: &'a Arc<Registry>,
     uploader: &'a Uploader,
-    totals: &'a Mutex<Totals>,
+    totals: Mutex<Totals>,
     moved: &'a Bar,
+    /// Blob transfers at once, across every platform: [`util::concurrency`].
+    transfers: Semaphore,
+    /// Each blob of the push by its digest in the registry, uploaded or found there once whatever
+    /// the platforms sharing it: its size.
+    blobs: std::sync::Mutex<HashMap<String, Arc<OnceCell<u64>>>>,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(source: &'a dyn Source, registry: &'a Arc<Registry>, uploader: &'a Uploader, moved: &'a Bar) -> Self {
+        Self {
+            source,
+            registry,
+            uploader,
+            totals: Mutex::default(),
+            moved,
+            transfers: Semaphore::new(util::concurrency()),
+            blobs: Default::default(),
+        }
+    }
+
+    /// `upload`'s size, run once for `digest` in this push: later callers wait for the first.
+    async fn once<F>(&self, digest: &str, upload: impl FnOnce() -> F) -> anyhow::Result<u64>
+    where
+        F: Future<Output = anyhow::Result<u64>>,
+    {
+        let cell = self.blobs.lock().unwrap().entry(digest.to_string()).or_default().clone();
+        cell.get_or_try_init(upload).await.copied()
+    }
+
     /// The image with tar layers; manifests the conversion leaves as they were keep their bytes.
     async fn convert(&self) -> anyhow::Result<Plan> {
-        let (top_type, top_digest) = self.source.top().await?;
-        let top =
-            self.source.manifest(&top_digest).await?.with_context(|| format!("manifest {top_digest} is missing"))?;
+        let (top_type, _, top) = self.source.top().await?;
         if !is_index(&top_type) {
             let (top_type, top) = self.image(&top).await?;
-            return Ok(Plan { children: vec![], top_type, top });
+            return Ok(Plan { children: vec![], attestations: vec![], top_type, top });
         }
         let index: Index = serde_json::from_slice(&top)?;
-        let mut children = Vec::new();
         // Every child is read before anything is uploaded: a nested index fails first.
-        for (i, d) in index.manifests.iter().enumerate() {
-            if let Some(bytes) = self.source.manifest(&d.digest).await? {
+        let mut held = Vec::new();
+        for (i, (d, bytes)) in manifests(self.source, &index.manifests).await?.into_iter().enumerate() {
+            if let Some(bytes) = bytes {
                 if is_index(&d.media_type) {
                     bail!("manifest {} is an index: nested indexes are not supported", d.digest);
                 }
-                children.push((i, d.clone(), bytes));
+                held.push((i, d, bytes));
             }
         }
-        if children.is_empty() {
+        if held.is_empty() {
             bail!("none of the image's manifests are available locally");
         }
-        // Image manifests first: attestations point at their new digests.
-        children.sort_by_key(|(_, d, _)| attestation(d));
-        let mut renamed = HashMap::new();
-        let mut plan = Vec::new();
-        let mut manifests = Vec::new();
-        for (i, d, bytes) in children {
-            let (new_type, new_bytes) =
-                if attestation(&d) { self.verbatim(&bytes, &renamed).await? } else { self.image(&bytes).await? };
-            let new_digest = sha256(&new_bytes);
-            renamed.insert(d.digest.clone(), new_digest.clone());
-            let mut nd = d.clone();
-            nd.media_type = new_type.clone();
-            nd.digest = new_digest.clone();
-            nd.size = new_bytes.len() as u64;
-            if let Some(a) = nd.annotations.as_mut()
-                && let Some(target) = a.get("vnd.docker.reference.digest").and_then(|t| renamed.get(t))
-            {
-                a.insert("vnd.docker.reference.digest".into(), target.clone());
-            }
-            plan.push((new_digest, new_type, new_bytes));
-            manifests.push((i, nd));
-        }
-        manifests.sort_by_key(|(i, _)| *i);
+        let (attestations, images): (Vec<_>, Vec<_>) = held.into_iter().partition(|(_, d, _)| attestation(d));
+        // Image manifests at once, their layers under one transfer limit; then the attestations,
+        // which point at the images' new digests.
+        let images = images.iter().map(|(i, d, bytes)| async move { anyhow::Ok((*i, *d, self.image(bytes).await?)) });
+        let images = futures::future::try_join_all(images).await?;
+        let renamed: HashMap<_, _> = images.iter().map(|(_, d, (_, b))| (d.digest.clone(), sha256(b))).collect();
+        let attestations = attestations.iter().map(|(i, d, bytes)| {
+            let renamed = &renamed;
+            async move { anyhow::Ok((*i, *d, self.verbatim(bytes, renamed).await?)) }
+        });
+        let attestations = futures::future::try_join_all(attestations).await?;
+        let mut listed = Vec::new();
+        let mut docs = |converted: Vec<(usize, &Descriptor, (String, Bytes))>| {
+            converted
+                .into_iter()
+                .map(|(i, d, (new_type, new_bytes))| {
+                    let mut nd = d.clone();
+                    nd.media_type = new_type.clone();
+                    nd.digest = sha256(&new_bytes);
+                    nd.size = new_bytes.len() as u64;
+                    if let Some(a) = nd.annotations.as_mut()
+                        && let Some(target) = a.get("vnd.docker.reference.digest").and_then(|t| renamed.get(t))
+                    {
+                        a.insert("vnd.docker.reference.digest".into(), target.clone());
+                    }
+                    let doc = (nd.digest.clone(), new_type, new_bytes);
+                    listed.push((i, nd));
+                    doc
+                })
+                .collect::<Vec<_>>()
+        };
+        let (children, attestations) = (docs(images), docs(attestations));
+        listed.sort_by_key(|(i, _)| *i);
         let mut out = index;
         out.media_type = Some(oci::OCI_INDEX.into());
-        out.manifests = manifests.into_iter().map(|(_, d)| d).collect();
+        out.manifests = listed.into_iter().map(|(_, d)| d).collect();
         let top = Plan::unchanged(&top, serde_json::to_vec(&out)?);
-        Ok(Plan { children: plan, top_type: oci::OCI_INDEX.into(), top })
+        Ok(Plan { children, attestations, top_type: oci::OCI_INDEX.into(), top })
     }
 
     /// The image as stored: every blob and manifest byte for byte.
     async fn preserve(&self) -> anyhow::Result<Plan> {
         let (plan, blobs) = Plan::verbatim(self.source).await?;
-        let blobs: Vec<_> = blobs
-            .into_iter()
-            .map(|d| {
-                let layer = oci::is_layer(&d.media_type).then(|| self.moved.layer(&d.digest, d.size));
-                (d, layer)
-            })
-            .collect();
-        futures::stream::iter(blobs.iter().map(anyhow::Ok))
-            .try_for_each_concurrent(util::concurrency(), |(d, layer)| self.raw_blob(d, layer.as_ref()))
-            .await?;
+        let uploads = blobs.iter().map(|d| self.raw_blob(d, oci::is_layer(&d.media_type)));
+        futures::future::try_join_all(uploads).await?;
         Ok(plan)
     }
 
@@ -432,19 +485,8 @@ impl Ctx<'_> {
             bail!("the config lists {} layers, the manifest {}", diffs.len(), m.layers.len());
         }
         self.small_blob(&m.config.digest, config).await?;
-        let progress: Vec<_> = m
-            .layers
-            .iter()
-            .zip(&diffs)
-            .map(|(l, d)| oci::is_layer(&l.media_type).then(|| self.moved.layer(d, l.size)))
-            .collect();
-        let sizes: Vec<_> = futures::stream::iter(
-            m.layers.iter().zip(diffs.iter()).zip(&progress).map(|((l, d), p)| self.layer(l, d, p.as_ref())),
-        )
-        .buffered(util::concurrency())
-        .collect()
-        .await;
-        let sizes = sizes.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
+        let sizes = m.layers.iter().zip(&diffs).map(|(l, d)| self.layer(l, d));
+        let sizes = futures::future::try_join_all(sizes).await?;
         m.to_tar(&diffs, sizes);
         Ok((oci::OCI_MANIFEST.into(), Plan::unchanged(bytes, serde_json::to_vec(&m)?)))
     }
@@ -452,10 +494,8 @@ impl Ctx<'_> {
     /// An attestation or artifact manifest: its blobs as is, references to renamed manifests fixed.
     async fn verbatim(&self, bytes: &Bytes, renamed: &HashMap<String, String>) -> anyhow::Result<(String, Bytes)> {
         let mut m: Manifest = serde_json::from_slice(bytes).context("invalid manifest")?;
-        for d in std::iter::once(&m.config).chain(m.layers.iter()) {
-            let blob = self.source.read_all(&d.digest, d.size).await?;
-            self.small_blob(&d.digest, blob).await?;
-        }
+        let blobs = std::iter::once(&m.config).chain(m.layers.iter()).map(|d| self.raw_blob(d, false));
+        futures::future::try_join_all(blobs).await?;
         if let Some(serde_json::Value::Object(s)) = m.extra.get_mut("subject")
             && let Some(new) = s.get("digest").and_then(|d| d.as_str()).and_then(|d| renamed.get(d)).cloned()
         {
@@ -465,82 +505,85 @@ impl Ctx<'_> {
         Ok((media_type, Plan::unchanged(bytes, serde_json::to_vec(&m)?)))
     }
 
-    /// Uploads a blob as stored unless the registry has it, checking its digest and size.
-    async fn raw_blob(&self, d: &Descriptor, progress: Option<&Layer>) -> anyhow::Result<()> {
-        if self.registry.blob(&d.digest).await?.is_some() {
-            if let Some(p) = progress {
-                p.state("exists");
-                self.moved.add(d.size);
-                self.totals.lock().await.existing += d.size;
+    /// Uploads a blob as stored unless the registry has it; a `layer` shows its progress.
+    async fn raw_blob(&self, d: &Descriptor, layer: bool) -> anyhow::Result<u64> {
+        self.once(&d.digest, || async {
+            let progress = layer.then(|| self.moved.layer(&d.digest, d.size));
+            let _transfer = self.transfers.acquire().await?;
+            if self.registry.blob(&d.digest).await?.is_some() {
+                if let Some(p) = &progress {
+                    p.state("exists");
+                    self.moved.add(d.size);
+                    self.totals.lock().await.existing += d.size;
+                }
+                return Ok(d.size);
             }
-            return Ok(());
-        }
-        let mut stream = self.source.read(&d.digest, d.size).await?;
-        let mut up = self.uploader.file(&d.digest, Some(d.size))?;
-        let (mut hasher, mut size) = (Sha256::new(), 0u64);
-        if let Some(p) = progress {
-            p.state("uploading");
-        }
-        while let Some(b) = stream.next().await {
-            let b = b?;
-            hasher.update(&b);
-            size += b.len() as u64;
-            if progress.is_some() {
-                self.moved.add(b.len() as u64);
+            let mut stream = self.source.read(&d.digest, d.size).await?;
+            let mut up = self.uploader.file(&d.digest, Some(d.size))?;
+            if let Some(p) = &progress {
+                p.state("uploading");
             }
-            up.write(b).await?;
-        }
-        let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
-        if digest != d.digest || size != d.size {
-            bail!("blob {} is {digest} ({size} bytes) in the source, the manifest says {} bytes", d.digest, d.size);
-        }
-        let done = up.finish().await?;
-        if let Some(p) = progress {
-            p.state("done");
-        }
-        let mut t = self.totals.lock().await;
-        t.registrations.push(Registration { digest, xet_hash: done.hash, size });
-        Ok(())
+            while let Some(b) = stream.next().await {
+                let b = b?;
+                if progress.is_some() {
+                    self.moved.add(b.len() as u64);
+                }
+                up.write(b).await?;
+            }
+            let done = up.finish().await?;
+            if let Some(p) = &progress {
+                p.state("done");
+            }
+            let registration = Registration { digest: d.digest.clone(), xet_hash: done.hash, size: d.size };
+            self.totals.lock().await.registrations.push(registration);
+            Ok(d.size)
+        })
+        .await
     }
 
-    async fn small_blob(&self, digest: &str, bytes: Bytes) -> anyhow::Result<()> {
-        if self.registry.blob(digest).await?.is_some() {
-            return Ok(());
-        }
-        let size = bytes.len() as u64;
-        let mut up = self.uploader.file(digest, Some(size))?;
-        up.write(bytes).await?;
-        let done = up.finish().await?;
-        let mut t = self.totals.lock().await;
-        t.registrations.push(Registration { digest: digest.into(), xet_hash: done.hash, size });
-        Ok(())
+    /// Uploads a config already read, unless the registry has it.
+    async fn small_blob(&self, digest: &str, bytes: Bytes) -> anyhow::Result<u64> {
+        self.once(digest, || async {
+            let size = bytes.len() as u64;
+            if self.registry.blob(digest).await?.is_some() {
+                return Ok(size);
+            }
+            let mut up = self.uploader.file(digest, Some(size))?;
+            up.write(bytes).await?;
+            let done = up.finish().await?;
+            let registration = Registration { digest: digest.into(), xet_hash: done.hash, size };
+            self.totals.lock().await.registrations.push(registration);
+            Ok(size)
+        })
+        .await
     }
 
     /// Returns the uploaded (or already present) tar size of a layer.
-    async fn layer(&self, layer: &Descriptor, diff_id: &str, progress: Option<&Layer>) -> anyhow::Result<u64> {
-        let Some(progress) = progress else {
-            let blob = self.source.read_all(&layer.digest, layer.size).await?;
-            let size = blob.len() as u64;
-            self.small_blob(&layer.digest, blob).await?;
-            return Ok(size);
-        };
-        if let Some(existing) = self.registry.blob(diff_id).await? {
-            progress.state("exists");
-            self.moved.add(layer.size);
-            self.totals.lock().await.existing += layer.size;
-            return existing.size.with_context(|| format!("the registry gave no size for layer {diff_id}"));
+    async fn layer(&self, layer: &Descriptor, diff_id: &str) -> anyhow::Result<u64> {
+        if !oci::is_layer(&layer.media_type) {
+            return self.raw_blob(layer, false).await;
         }
-        let stream = self.source.read(&layer.digest, layer.size).await?;
-        let upload = self.uploader.file(diff_id, None)?;
-        progress.state("uploading");
-        let (digest, size, done) = decode_into(stream, upload, self.moved).await?;
-        if digest != diff_id {
-            bail!("layer {} decompresses to {digest}, the config says {diff_id}", layer.digest);
-        }
-        progress.state("done");
-        let mut t = self.totals.lock().await;
-        t.registrations.push(Registration { digest, xet_hash: done.hash, size });
-        Ok(size)
+        self.once(diff_id, || async {
+            let progress = self.moved.layer(diff_id, layer.size);
+            let _transfer = self.transfers.acquire().await?;
+            if let Some(existing) = self.registry.blob(diff_id).await? {
+                progress.state("exists");
+                self.moved.add(layer.size);
+                self.totals.lock().await.existing += layer.size;
+                return existing.size.with_context(|| format!("the registry gave no size for layer {diff_id}"));
+            }
+            let stream = self.source.read(&layer.digest, layer.size).await?;
+            let upload = self.uploader.file(diff_id, None)?;
+            progress.state("uploading");
+            let (digest, size, done) = decode_into(stream, upload, self.moved).await?;
+            if digest != diff_id {
+                bail!("layer {} decompresses to {digest}, the config says {diff_id}", layer.digest);
+            }
+            progress.state("done");
+            self.totals.lock().await.registrations.push(Registration { digest, xet_hash: done.hash, size });
+            Ok(size)
+        })
+        .await
     }
 }
 
@@ -663,13 +706,15 @@ mod tests {
 
     #[async_trait]
     impl Source for Fake {
-        async fn top(&self) -> anyhow::Result<(String, String)> {
-            Ok(self.top.clone())
+        async fn top(&self) -> anyhow::Result<(String, String, Bytes)> {
+            let (media_type, digest) = self.top.clone();
+            let bytes = self.blobs.get(&digest).cloned().context("no top manifest")?;
+            Ok((media_type, digest, bytes))
         }
         async fn manifest(&self, digest: &str) -> anyhow::Result<Option<Bytes>> {
             Ok(self.blobs.get(digest).cloned())
         }
-        async fn read(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
+        async fn open(&self, digest: &str, _: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
             let b = self.blobs.get(digest).cloned().with_context(|| format!("no blob {digest}"))?;
             Ok(futures::stream::once(async { Ok(b) }).boxed())
         }
@@ -723,11 +768,8 @@ mod tests {
         let (image, att) = (s.blobs[&image_digest].clone(), s.blobs[&att_digest].clone());
 
         let (plan, blobs) = Plan::verbatim(&s).await.unwrap();
-        let children: Vec<_> = plan.children.iter().map(|(d, t, b)| (d.as_str(), t.as_str(), b.clone())).collect();
-        assert_eq!(
-            children,
-            [(image_digest.as_str(), oci::DOCKER_MANIFEST, image), (att_digest.as_str(), oci::OCI_MANIFEST, att)]
-        );
+        assert_eq!(plan.children, [(image_digest, oci::DOCKER_MANIFEST.to_string(), image)]);
+        assert_eq!(plan.attestations, [(att_digest, oci::OCI_MANIFEST.to_string(), att)]);
         assert_eq!((plan.top_type.as_str(), plan.top), (oci::OCI_INDEX, index));
         let blobs: Vec<_> = blobs.iter().map(|d| d.digest.clone()).collect();
         assert_eq!(blobs, [sha256(b"{}"), sha256(b"gz"), sha256(b"intoto")]);
@@ -809,19 +851,25 @@ mod tests {
 
         let (plan, blobs) = Plan::verbatim(&remote).await.unwrap();
         assert_eq!((plan.top_type.as_str(), &plan.top), (oci::OCI_INDEX, &index));
-        let children: Vec<_> = plan.children.iter().map(|(d, _, _)| d.as_str()).collect();
-        assert_eq!(children, [image.as_str(), att.as_str()]);
+        let digests = |docs: &[Doc]| docs.iter().map(|(d, _, _)| d.clone()).collect::<Vec<_>>();
+        assert_eq!((digests(&plan.children), digests(&plan.attestations)), (vec![image.clone()], vec![att.clone()]));
         assert_eq!(blobs.len(), 3);
-        // The tag once; the index is not read again by its digest.
-        assert_eq!(*asked.lock().unwrap(), ["v1", image.as_str(), att.as_str()]);
+        // The tag once, then its children (at once); the index is not read again by its digest.
+        let mut asked = asked.lock().unwrap().clone();
+        asked[1..].sort();
+        let mut children = [image, att];
+        children.sort();
+        assert_eq!(asked, [&["v1".to_string()][..], &children].concat());
         assert_eq!(remote.read_all(&layer, 2).await.unwrap(), layer_bytes);
     }
 
     type Puts = Arc<std::sync::Mutex<Vec<(String, String, Bytes)>>>;
 
-    /// A loopback destination registry whose Xet storage is in memory; its image (`acme/app:v1`) and
-    /// the manifests put to it: (reference, content type, bytes).
-    async fn destination() -> (ImageRef, Puts) {
+    type Registered = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A loopback destination registry whose Xet storage is in memory; its image (`acme/app:v1`), the
+    /// manifests put to it: (reference, content type, bytes), and the digests registered.
+    async fn destination() -> (ImageRef, Puts, Registered) {
         use axum::Router;
         use axum::extract::Path;
         use axum::http::{HeaderMap, StatusCode, header};
@@ -837,9 +885,12 @@ mod tests {
         let puts = Puts::default();
         let log = puts.clone();
         let token = || async { axum::Json(json!({ "casUrl": "memory://", "accessToken": "t", "exp": 4102444800u64 })) };
-        let register = |axum::Json(body): axum::Json<serde_json::Value>| async move {
-            let n = body["blobs"].as_array().map_or(0, Vec::len);
-            axum::Json(json!({ "blobs": vec![json!({ "created": true }); n] }))
+        let registered = Registered::default();
+        let seen = registered.clone();
+        let register = move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            let blobs = body["blobs"].as_array().cloned().unwrap_or_default();
+            seen.lock().unwrap().extend(blobs.iter().map(|b| b["digest"].as_str().unwrap_or_default().to_string()));
+            axum::Json(json!({ "blobs": vec![json!({ "created": true }); blobs.len()] }))
         };
         let manifest = move |Path((_, _, reference)): Path<(String, String, String)>, h: HeaderMap, body: Bytes| async move {
             let content_type = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or_default();
@@ -855,7 +906,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (ImageRef::parse(&format!("{addr}/acme/app:v1")).unwrap(), puts)
+        (ImageRef::parse(&format!("{addr}/acme/app:v1")).unwrap(), puts, registered)
     }
 
     fn gzip(data: &[u8], mtime: u32) -> Vec<u8> {
@@ -897,7 +948,7 @@ mod tests {
         let (_, diff) = gzipped(&mut s);
         let index = s.blobs[&s.top.1].clone();
         let (remote, _) = serve(s).await;
-        let (dst, puts) = destination().await;
+        let (dst, puts, _) = destination().await;
 
         push(&copy(&dst, &remote, false)).await.unwrap();
         let puts = std::mem::take(&mut *puts.lock().unwrap());
@@ -911,7 +962,7 @@ mod tests {
         let top: serde_json::Value = serde_json::from_slice(top).unwrap();
         assert_eq!(top["manifests"][0]["digest"], json!(child));
 
-        let (dst, puts) = destination().await;
+        let (dst, puts, _) = destination().await;
         let digest = push(&copy(&dst, &remote, true)).await.unwrap();
         assert_eq!(digest, sha256(&index));
         let puts = puts.lock().unwrap();
@@ -929,7 +980,7 @@ mod tests {
         tampered[4] ^= 1;
         s.blobs.insert(layer.clone(), tampered.into());
         let (remote, _) = serve(s).await;
-        let (dst, puts) = destination().await;
+        let (dst, puts, _) = destination().await;
         let err = push(&copy(&dst, &remote, false)).await.unwrap_err();
         assert_eq!(format!("{err:#}"), format!("blob {layer} does not match its digest"));
         assert!(puts.lock().unwrap().is_empty());
@@ -946,13 +997,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_remote_blob_over_its_size_is_refused_by_its_content_length() {
+    async fn a_remote_blob_of_another_size_is_refused_by_its_content_length() {
         let mut s = Fake::default();
         s.top = (oci::OCI_MANIFEST.into(), s.add(&b"{}"[..]));
         let blob = s.add(&b"abcd"[..]);
         let (remote, _) = serve(s).await;
-        let err = remote.read(&blob, 3).await.err().unwrap();
-        assert_eq!(err.to_string(), format!("blob {blob} is 4 bytes by its Content-Length, over its 3"));
+        for size in [3, 5] {
+            let err = remote.read(&blob, size).await.err().unwrap();
+            assert_eq!(err.to_string(), format!("blob {blob} is 4 bytes by its Content-Length, not {size}"));
+        }
     }
 
     #[tokio::test]
@@ -972,11 +1025,11 @@ mod tests {
 
     /// Converts `source` into a loopback destination.
     async fn convert(source: &dyn Source) -> anyhow::Result<Plan> {
-        let (dst, _) = destination().await;
+        let (dst, _, _) = destination().await;
         let registry = Registry::new(&dst, None, true)?;
         let uploader = Xet::new(registry.clone())?.uploader().await?;
-        let (totals, moved) = (Mutex::new(Totals::default()), Bar::default());
-        Ctx { source, registry: &registry, uploader: &uploader, totals: &totals, moved: &moved }.convert().await
+        let moved = Bar::default();
+        Ctx::new(source, &registry, &uploader, &moved).convert().await
     }
 
     /// `s`'s index (from [`gzipped`]) with a nested index added after its image; that index's bytes.
@@ -1001,6 +1054,54 @@ mod tests {
         let (remote, _) = serve(s).await;
         let err = convert(&remote).await.err().unwrap();
         assert_eq!(err.to_string(), format!("manifest {digest} is an index: nested indexes are not supported"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_shared_by_platforms_is_uploaded_and_registered_once() {
+        let mut s = Fake::default();
+        let (_, diff) = gzipped(&mut s);
+        // A second platform with the same config and layer.
+        let mut index: serde_json::Value = serde_json::from_slice(&s.blobs[&s.top.1]).unwrap();
+        let mut image: serde_json::Value =
+            serde_json::from_slice(&s.blobs[index["manifests"][0]["digest"].as_str().unwrap()]).unwrap();
+        image["annotations"] = json!({ "platform": "arm64" });
+        let image = serde_json::to_vec(&image).unwrap();
+        let mut child = desc(oci::DOCKER_MANIFEST, &s.add(image.clone()), image.len());
+        child["platform"] = json!({ "os": "linux", "architecture": "arm64" });
+        index["manifests"].as_array_mut().unwrap().push(child);
+        s.top.1 = s.add(serde_json::to_vec(&index).unwrap());
+        let config = image_config(&s);
+        let (remote, _) = serve(s).await;
+        let (dst, puts, registered) = destination().await;
+        push(&copy(&dst, &remote, false)).await.unwrap();
+        let mut registered = registered.lock().unwrap().clone();
+        registered.sort();
+        let mut expected = vec![config, diff];
+        expected.sort();
+        assert_eq!(registered, expected);
+        // Both image manifests, then the index.
+        assert_eq!(puts.lock().unwrap().len(), 3);
+    }
+
+    /// The config digest of `s`'s first image manifest.
+    fn image_config(s: &Fake) -> String {
+        let index: serde_json::Value = serde_json::from_slice(&s.blobs[&s.top.1]).unwrap();
+        let image: serde_json::Value =
+            serde_json::from_slice(&s.blobs[index["manifests"][0]["digest"].as_str().unwrap()]).unwrap();
+        image["config"]["digest"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_blob_too_large_for_memory_is_not_read() {
+        let mut s = Fake::default();
+        s.top = (oci::OCI_MANIFEST.into(), s.add(&b"{}"[..]));
+        let config = s.add(&b"{}"[..]);
+        let (remote, _) = serve(s).await;
+        let err = remote.read_all(&config, MAX_IN_MEMORY + 1).await.err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!("blob {config} is {} bytes, over the {MAX_IN_MEMORY} read into memory", MAX_IN_MEMORY + 1)
+        );
     }
 
     #[tokio::test]
