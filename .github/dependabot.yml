@@ -20,3 +20,9 @@ updates:
       actions:
         patterns:
           - "*"
+  - package-ecosystem: "docker"
+    directory: "/helper"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
