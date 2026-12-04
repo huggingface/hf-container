@@ -70,7 +70,7 @@ OCI layouts (`pull -o`, `push --from oci:<dir>`) are bind-mounted into the helpe
 directory must be shared with the VM, and writable for `pull -o`.
 
 The Hugging Face token goes on the helper's stdin, never on a command line or in its logs (in a Job,
-it is the `HF_TOKEN` secret). The helper sends it to cr.hf.co's token endpoint on the Hub, and to no other registry unless
+it is the `HF_TOKEN` secret, read by `hf-container-helper --hostless`). The helper sends it to cr.hf.co's token endpoint on the Hub, and to no other registry unless
 `HF_CONTAINER_TOKEN_REGISTRIES` lists it.
 
 ## Requirements
@@ -95,8 +95,7 @@ it is the `HF_TOKEN` secret). The helper sends it to cr.hf.co's token endpoint o
 | `HF_CONTAINER_CHUNK_CACHE_BYTES` | 0 (off) | Xet chunk cache for pulls, in bytes: re-pulls of rebuilt layers get cheaper, cold pulls slower |
 | `HF_CONTAINER_CACHE_VOLUME` | `hf-container-cache` | named volume for the helper's Xet caches |
 | `HF_CONTAINER_HELPER_IMAGE` | pinned for each version | the helper image (also the image of `copy --job`) |
-| `HF_CONTAINER_HELPER_BIN` | downloaded from the helper image | the helper binary `copy` runs |
-| `HF_CONTAINER_HOSTLESS` | | `1`: the helper reads `HF_TOKEN` and `HF_CONTAINER_SOURCE_LOGIN` instead of stdin, and runs to the end (how `copy --job` runs it) |
+| `HF_CONTAINER_HELPER_BIN` | downloaded from the helper image (which must then be pinned by digest) | the helper binary `copy` runs |
 | `HF_CONTAINER_CONTAINERD_ADDRESS` | from `docker info` | containerd's socket, on the daemon's host |
 | `HF_CONTAINER_INSECURE_REGISTRIES` | | comma-separated `host:port` served over plain HTTP (loopback always is) |
 | `HF_CONTAINER_TOKEN_REGISTRIES` | | comma-separated `host:port` that get the Hugging Face token besides cr.hf.co (dev registries), at an https token endpoint, or any for a plain-HTTP registry |

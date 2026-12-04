@@ -11,9 +11,9 @@ from pathlib import Path
 
 import click
 
-from . import docker, native
+from . import docker
 from .docker import Builder, Daemon
-from .helper import LAYOUT, Failed, Helper, Layout, NativeHelper
+from .helper import LAYOUT, Failed, Helper, Layout, helper_image
 from .job import copy_in_job
 from .reference import HF_REGISTRY, ImageRef, gets_hf_token, source_registry
 
@@ -233,10 +233,12 @@ def copy(token: str | None, source: str, image: str, preserve_digests: bool, job
     registry = source_registry(source)
     login = {} if gets_hf_token(registry) else docker.login(registry)
     if job:
-        click.echo(copy_in_job(Helper(None).image, op, hf_token(token), login))
+        click.echo(copy_in_job(helper_image(), op, hf_token(token), login))
         return
+    from . import native
+
     try:
-        helper = NativeHelper(native.binary())
+        helper = Helper(None, binary=native.binary(helper_image()))
     except native.Unavailable as e:
         click.echo(f"{e}: copying through Docker", err=True)
         helper = Helper(None)

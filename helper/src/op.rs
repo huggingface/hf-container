@@ -3,8 +3,8 @@
 //! are local. The HF token is the first line of stdin; for `copy`, the second is the source registry's
 //! Docker login (JSON, `{}` for none). The next line, or EOF, stops it. Results are JSON lines on stdout.
 //!
-//! With `HF_CONTAINER_HOSTLESS=1` (a HF Job, or any run without the CLI), stdin is not read: the token is
-//! `HF_TOKEN`, the source's login `HF_CONTAINER_SOURCE_LOGIN` (the same JSON), and only a signal stops it.
+//! With `--hostless` (a Hugging Face Job), stdin is not read: the token is `HF_TOKEN`, the source's login
+//! `HF_CONTAINER_SOURCE_LOGIN` (the same JSON), and only a signal stops it.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -84,8 +84,8 @@ struct Removed {
 
 impl Op {
     /// Runs against the daemon's `store` (none for OCI layouts).
-    pub async fn execute(self, store: Option<Store>) -> anyhow::Result<()> {
-        let mut host = HostLink::attach();
+    pub async fn execute(self, store: Option<Store>, hostless: bool) -> anyhow::Result<()> {
+        let mut host = HostLink::attach(hostless);
         let token = host.token().await?;
         match self {
             Op::Pull { image, platform, if_stale, platform_asked, output, owner } => {
@@ -276,21 +276,22 @@ impl Op {
 /// stdin from the host, or the environment when there is no host.
 enum HostLink {
     Stdin(Lines<BufReader<tokio::io::Stdin>>),
-    Hostless,
+    Hostless { token: String, login: String },
 }
 
 impl HostLink {
-    fn attach() -> Self {
-        match std::env::var("HF_CONTAINER_HOSTLESS").is_ok_and(|v| v == "1") {
-            true => Self::Hostless,
-            false => Self::Stdin(BufReader::new(tokio::io::stdin()).lines()),
+    fn attach(hostless: bool) -> Self {
+        if !hostless {
+            return Self::Stdin(BufReader::new(tokio::io::stdin()).lines());
         }
+        let var = |name| std::env::var(name).unwrap_or_default();
+        Self::Hostless { token: var("HF_TOKEN"), login: var("HF_CONTAINER_SOURCE_LOGIN") }
     }
 
     async fn token(&mut self) -> anyhow::Result<Option<String>> {
         let line = match self {
             Self::Stdin(lines) => lines.next_line().await?.context("no token line on stdin")?,
-            Self::Hostless => std::env::var("HF_TOKEN").unwrap_or_default(),
+            Self::Hostless { token, .. } => token.clone(),
         };
         Ok(Some(line.trim().to_string()).filter(|t| !t.is_empty()))
     }
@@ -299,7 +300,7 @@ impl HostLink {
     async fn login(&mut self) -> anyhow::Result<Option<Login>> {
         match self {
             Self::Stdin(lines) => Login::parse(&lines.next_line().await?.context("no login line on stdin")?),
-            Self::Hostless => Login::parse(&std::env::var("HF_CONTAINER_SOURCE_LOGIN").unwrap_or_default()),
+            Self::Hostless { login, .. } => Login::parse(login),
         }
     }
 
@@ -309,7 +310,7 @@ impl HostLink {
             Self::Stdin(mut lines) => {
                 let _ = lines.next_line().await;
             }
-            Self::Hostless => std::future::pending().await,
+            Self::Hostless { .. } => std::future::pending().await,
         }
     }
 }
@@ -503,29 +504,13 @@ mod tests {
         assert_eq!(calls, [d.as_str(), "v1"]);
     }
 
-    /// `HF_CONTAINER_HOSTLESS=1` reads the token and the login from the environment and never stops.
-    /// Setting variables here would race the other tests: this test runs itself again in a child process.
     #[tokio::test]
-    async fn a_hostless_helper_reads_the_environment() {
-        let name = "op::tests::a_hostless_helper_reads_the_environment";
-        if std::env::var("HF_CONTAINER_HOSTLESS").is_ok() {
-            let mut host = HostLink::attach();
-            assert!(matches!(host, HostLink::Hostless));
-            assert_eq!(host.token().await.unwrap().as_deref(), Some("hf_env"));
-            assert_eq!(host.login().await.unwrap().unwrap().username(), "octo");
-            let stopped = tokio::time::timeout(std::time::Duration::from_millis(50), host.stopped()).await;
-            assert!(stopped.is_err(), "a hostless helper stopped");
-            return;
-        }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--quiet"])
-            .env("HF_CONTAINER_HOSTLESS", "1")
-            .env("HF_TOKEN", "hf_env")
-            .env("HF_CONTAINER_SOURCE_LOGIN", r#"{"username":"octo","password":"s3cr3t"}"#)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        assert!(child.status.success() && stdout.contains("1 passed"), "{stdout}");
+    async fn a_hostless_link_reads_what_it_was_given_and_never_stops() {
+        let login = r#"{"username":"octo","password":"s3cr3t"}"#.to_string();
+        let mut host = HostLink::Hostless { token: " hf_env ".into(), login };
+        assert_eq!(host.token().await.unwrap().as_deref(), Some("hf_env"));
+        assert_eq!(host.login().await.unwrap().unwrap().username(), "octo");
+        let stopped = tokio::time::timeout(std::time::Duration::from_millis(50), host.stopped()).await;
+        assert!(stopped.is_err(), "a hostless link stopped");
     }
 }

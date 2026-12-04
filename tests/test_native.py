@@ -10,6 +10,7 @@ import pytest
 
 from hf_container import native
 from hf_container.native import Registry, Unavailable, install
+from hf_container.reference import ImageRef
 
 
 def digest(data: bytes) -> str:
@@ -29,7 +30,7 @@ class FakeRegistry(Registry):
     """A pinned helper index: linux/amd64 on top of a base layer, darwin/arm64 alone."""
 
     def __init__(self):
-        super().__init__("cr.hf.co/huggingface/hf-container-helper:1.0.0")
+        super().__init__(ImageRef.parse("cr.hf.co/huggingface/hf-container-helper:1.0.0"))
         self.blobs: dict[str, bytes] = {}
         entries = []
         for (os_name, arch), layers in {
@@ -83,13 +84,15 @@ def test_install_checks_every_digest(tmp_path: Path):
 def test_binary_is_downloaded_once(monkeypatch, tmp_path: Path):
     registry = FakeRegistry()
     monkeypatch.delenv("HF_CONTAINER_HELPER_BIN", raising=False)
-    monkeypatch.setattr(native, "HELPER_IMAGE", f"{registry.name}@{registry.index}")
     monkeypatch.setattr(native, "cache_dir", lambda: tmp_path)
     monkeypatch.setattr(native, "this_platform", lambda: ("darwin", "arm64"))
-    monkeypatch.setattr(native, "Registry", lambda name: registry)
-    path = native.binary()
+    monkeypatch.setattr(native, "Registry", lambda ref: registry)
+    image = f"{registry.name}:1.0.0@{registry.index}"
+    path = native.binary(image)
     assert path == tmp_path / f"{registry.index.removeprefix('sha256:')}-darwin-arm64" / "hf-container-helper"
     registry.blobs.clear()
-    assert native.binary() == path
+    assert native.binary(image) == path
+    with pytest.raises(click.ClickException, match="not pinned by digest"):
+        native.binary(f"{registry.name}:dev")
     monkeypatch.setenv("HF_CONTAINER_HELPER_BIN", "/opt/helper")
-    assert native.binary() == Path("/opt/helper")
+    assert native.binary(f"{registry.name}:dev") == Path("/opt/helper")

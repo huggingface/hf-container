@@ -13,8 +13,6 @@ from .progress import Progress
 
 TIMEOUT = "2h"
 """The Job's limit: Jobs stop after 30 minutes by default, short for a 10 GB image."""
-XET_CACHE = "/tmp/hf-xet"
-"""Distroless has a writable /tmp."""
 
 
 def copy_in_job(image: str, op: list[str], token: str | None, login: dict[str, str]) -> str:
@@ -24,20 +22,24 @@ def copy_in_job(image: str, op: list[str], token: str | None, login: dict[str, s
     if not token:
         raise click.ClickException("copy --job needs a Hugging Face token: hf auth login, HF_TOKEN or --token")
     api = HfApi(token=token)
-    env = {name: os.environ[name] for name in sorted(os.environ) if forwarded(name)}
-    env |= {"HF_CONTAINER_HOSTLESS": "1", "HF_XET_CACHE": XET_CACHE}
-    secrets = {"HF_TOKEN": token, **({"HF_CONTAINER_SOURCE_LOGIN": json.dumps(login)} if login else {})}
-    job = api.run_job(image=image, command=["/hf-container-helper", *op], env=env, secrets=secrets, timeout=TIMEOUT)
+    env = {name: value for name, value in os.environ.items() if forwarded(name)}
+    # Distroless has a writable /tmp.
+    env["HF_XET_CACHE"] = "/tmp/hf-xet"
+    secrets = {"HF_TOKEN": token}
+    if login:
+        secrets["HF_CONTAINER_SOURCE_LOGIN"] = json.dumps(login)
+    command = ["/hf-container-helper", "--hostless", *op]
+    job = api.run_job(image=image, command=command, env=env, secrets=secrets, timeout=TIMEOUT)
     ref = f"{job.owner.name}/{job.id}"
     click.echo(f"Copying in Job {job.url}", err=True)
     progress, digest = Progress(), None
     try:
         api.wait_for_job(job.id, namespace=job.owner.name, stages=[JobStage.RUNNING])
-        for line in api.fetch_job_logs(job_id=job.id, namespace=job.owner.name, follow=True):
-            event = Running.parse(line := line.rstrip("\n")) if line.startswith("{") else {}
-            if event.get("digest"):
-                digest = event["digest"]
-            elif not (event and progress.event(event)):
+        logs = api.fetch_job_logs(job_id=job.id, namespace=job.owner.name, follow=True)
+        for line in Running.draw(logs, progress):
+            if found := Running.parse(line).get("digest"):
+                digest = found
+            else:
                 progress.log(line)
         final = api.wait_for_job(job.id, namespace=job.owner.name)
     except KeyboardInterrupt:

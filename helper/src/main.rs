@@ -19,6 +19,10 @@ struct Cli {
     namespace: Option<String>,
     #[arg(long, requires = "containerd")]
     snapshotter: Option<String>,
+    /// No host on stdin (a Hugging Face Job): the token is `HF_TOKEN`, the source's login
+    /// `HF_CONTAINER_SOURCE_LOGIN`, and the op runs to the end.
+    #[arg(long)]
+    hostless: bool,
     #[command(subcommand)]
     op: Op,
 }
@@ -41,7 +45,7 @@ async fn main() {
         .init();
     let cli = Cli::parse();
     let store = cli.store();
-    let code = match cli.op.execute(store).await {
+    let code = match cli.op.execute(store, cli.hostless).await {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -95,7 +99,8 @@ mod tests {
         assert!(matches!(cli.op, Op::Push { ref from, preserve_digests: true, .. } if from == "oci:/layout"));
 
         let cli = parse(&["copy", "--preserve-digests", "--", "--busybox", "cr.hf.co/a/b"]);
-        assert!(cli.store().is_none());
+        assert!(cli.store().is_none() && !cli.hostless);
+        assert!(parse(&["--hostless", "copy", "busybox", "cr.hf.co/a/b"]).hostless);
         assert!(matches!(cli.op, Op::Copy { ref source, preserve_digests: true, .. } if source == "--busybox"));
 
         let cli = parse(&[&store[..], &["serve", "cr.hf.co/a/b"]].concat());

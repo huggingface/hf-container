@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -70,11 +71,23 @@ def native(env: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k != "DOCKER_DEFAULT_PLATFORM"}
 
 
-class Helper:
-    """Runs helper containers against one daemon's image store, or none (`copy`, `remove`)."""
+def helper_image() -> str:
+    return os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
 
-    def __init__(self, daemon: Daemon | None, network: str = "host", env: dict[str, str] | None = None):
-        self.image = os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
+
+class Helper:
+    """Runs helper containers against one daemon's image store, or none (`copy`, `remove`); with `binary`,
+    runs that helper binary on this machine instead, without Docker (`copy`)."""
+
+    def __init__(
+        self,
+        daemon: Daemon | None,
+        network: str = "host",
+        env: dict[str, str] | None = None,
+        binary: Path | None = None,
+    ):
+        self.image = helper_image()
+        self.binary = binary
         self.daemon = daemon
         self.network = network
         """`docker run --network`: BuildKit's network, or the daemon's."""
@@ -82,6 +95,8 @@ class Helper:
         """Set in the helper's environment: options that a helper older than this CLI ignores."""
 
     def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
+        if self.binary:
+            return [str(self.binary), *op]
         volume = os.environ.get("HF_CONTAINER_CACHE_VOLUME") or CACHE_VOLUME
         cmd = ["docker", "run", "--rm", "-i", "--init", "--network", self.network]
         store = layout is None and self.daemon is not None
@@ -94,7 +109,9 @@ class Helper:
             mount = f"type=bind,src={src},dst={LAYOUT}"
             cmd += ["--mount", mount if layout.writable else f"{mount},readonly"]
         cmd += ["-v", f"{volume}:{CACHE_DIR}", "-e", f"HF_XET_CACHE={CACHE_DIR}"]
-        cmd += [a for name in sorted(os.environ) if forwarded(name) for a in ("-e", name)]
+        for name in sorted(os.environ):
+            if forwarded(name):
+                cmd += ["-e", name]
         for name, value in sorted(self.env.items()):
             cmd += ["-e", f"{name}={value}"]
         cmd.append(self.image)
@@ -122,7 +139,8 @@ class Helper:
     ) -> Running:
         """Starts `op` and hands it the token, then `lines`; with `progress`, its stderr is printed above it."""
         try:
-            self.fetch()
+            if self.binary is None:
+                self.fetch()
             proc = subprocess.Popen(
                 self.command(op, layout),
                 env=native(dict(os.environ)),
@@ -133,6 +151,8 @@ class Helper:
                 errors="replace",
             )
         except FileNotFoundError as e:
+            if self.binary:
+                raise click.ClickException(f"failed to run {self.binary}") from e
             raise click.ClickException("failed to run docker (is Docker installed?)") from e
         running = Running(proc, progress)
         for line in (token or "", *lines):
@@ -143,21 +163,6 @@ class Helper:
         """Runs `op` to completion, drawing its progress; returns its result."""
         with self.start(op, token, layout, Progress(), lines) as running:
             return running.result(running.wait())
-
-
-class NativeHelper(Helper):
-    """The helper binary run on this machine, without Docker: for `copy`, which needs no image store. It
-    inherits the environment, settings and Xet cache included."""
-
-    def __init__(self, binary: Path):
-        super().__init__(None)
-        self.binary = binary
-
-    def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
-        return [str(self.binary), *op]
-
-    def fetch(self) -> None:
-        pass
 
 
 class Running:
@@ -205,14 +210,18 @@ class Running:
 
     def wait(self) -> list[str]:
         """The rest of what the helper prints, its progress drawn."""
-        lines = []
-        for line in self.proc.stdout:
-            line = line.rstrip("\n")
-            if self.progress and line.startswith("{") and self.progress.event(Running.parse(line)):
-                continue
-            lines.append(line)
+        lines = list(Running.draw(self.proc.stdout, self.progress))
         self.exit()
         return lines
+
+    @staticmethod
+    def draw(lines: Iterable[str], progress: Progress | None) -> Iterator[str]:
+        """The helper's output lines that are not progress; progress lines are drawn on `progress`."""
+        for line in lines:
+            line = line.rstrip("\n")
+            if progress and line.startswith("{") and progress.event(Running.parse(line)):
+                continue
+            yield line
 
     def forward(self, progress: Progress) -> None:
         """Prints the helper's stderr above `progress`."""

@@ -396,8 +396,8 @@ impl Registry {
             let body = resp.text().await.unwrap_or_default();
             match oci_error(&body) {
                 Some((code, message)) if code == "NAME_UNKNOWN" => return Err(self.missing(message)),
-                Some((code, message)) if code == "NAME_INVALID" => bail!("{}: {message}", self.name),
-                _ => bail!("this registry does not support Xet transfers"),
+                Some((_, message)) => bail!("{}: {message}", self.name),
+                None => bail!("this registry does not support Xet transfers"),
             }
         }
         let t: CasToken = self.checked(resp, "Xet token").await?.json().await?;
@@ -628,7 +628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_invalid_name_says_why() {
+    async fn a_registry_error_says_why() {
         let body = r#"{"errors":[{"code":"NAME_INVALID","message":"repository name \"Acme/app\" is invalid"}]}"#;
         let registry = registry(StatusCode::BAD_REQUEST, body).await;
         let err = registry.xet_token(true).await.unwrap_err().to_string();

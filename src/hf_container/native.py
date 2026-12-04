@@ -1,7 +1,7 @@
-"""The helper binary, run on this machine without Docker (`copy`). It comes from the pinned helper image,
-whose index also lists darwin/amd64 and darwin/arm64 entries holding only the binary: Docker never picks
-them, this module does. Each step is checked against the digest that names it, from the pinned index
-down to the layer."""
+"""The helper binary, run on this machine without Docker (`copy`). It comes from the helper image, whose
+index also lists darwin/amd64 and darwin/arm64 entries holding only the binary: Docker never picks them,
+this module does. Each step is checked against the digest that names it, from the pinned index down to
+the layer. Imported by `copy` only: urllib and tarfile stay out of the other commands' startup."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import json
 import os
 import platform
 import re
-import stat
 import sys
 import tarfile
 import urllib.error
@@ -20,35 +19,37 @@ from pathlib import Path
 
 import click
 
-from ._pin import HELPER_IMAGE
+from .reference import ImageRef
 
 BINARY = "hf-container-helper"
-ARCHES = {"x86_64": "amd64", "amd64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 TIMEOUT = 60
 
 
 class Unavailable(Exception):
-    """The pinned helper image has no binary for this platform."""
+    """The helper image has no binary for this platform."""
 
 
 def this_platform() -> tuple[str, str]:
-    os_name = {"linux": "linux", "darwin": "darwin"}.get(sys.platform, sys.platform)
     machine = platform.machine().lower()
-    return os_name, ARCHES.get(machine, machine)
+    return sys.platform, {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
 
 
-def binary() -> Path:
-    """The helper binary: HF_CONTAINER_HELPER_BIN, else the pinned image's, downloaded once into the cache."""
+def binary(image: str) -> Path:
+    """The helper binary: HF_CONTAINER_HELPER_BIN, else `image`'s, downloaded once into the cache."""
     if local := os.environ.get("HF_CONTAINER_HELPER_BIN"):
         return Path(local)
-    name, digest = HELPER_IMAGE.split("@")
+    if "@" not in image:
+        raise click.ClickException(
+            f"{image} is not pinned by digest: set HF_CONTAINER_HELPER_BIN to run a local helper"
+        )
+    ref = ImageRef.parse(image)
     os_name, arch = this_platform()
-    path = cache_dir() / f"{digest.removeprefix('sha256:')}-{os_name}-{arch}" / BINARY
+    path = cache_dir() / f"{ref.digest.removeprefix('sha256:')}-{os_name}-{arch}" / BINARY
     if not path.is_file():
-        click.echo(f"Downloading the helper for {os_name}/{arch} from {name}", err=True)
-        install(Registry(name), digest, os_name, arch, path)
+        click.echo(f"Downloading the helper for {os_name}/{arch} from {ref}", err=True)
+        install(Registry(ref), ref.digest, os_name, arch, path)
     return path
 
 
@@ -59,47 +60,40 @@ def cache_dir() -> Path:
 
 
 def install(registry: Registry, digest: str, os_name: str, arch: str, path: Path) -> None:
-    index = registry.get_json(f"manifests/{digest}", digest, INDEX_TYPES)
-    entry = next(
-        (
-            m
-            for m in index.get("manifests", [])
-            if m.get("platform", {}).get("os") == os_name and m.get("platform", {}).get("architecture") == arch
-        ),
-        None,
-    )
-    if entry is None:
+    for entry in registry.get_json("manifests", digest, INDEX_TYPES).get("manifests", []):
+        p = entry.get("platform", {})
+        if (p.get("os"), p.get("architecture")) == (os_name, arch):
+            break
+    else:
         raise Unavailable(f"{registry.name}@{digest} has no helper for {os_name}/{arch}")
-    manifest = registry.get_json(f"manifests/{entry['digest']}", entry["digest"], MANIFEST_TYPES)
+    manifest = registry.get_json("manifests", entry["digest"], MANIFEST_TYPES)
     # The binary is the image's last layer, on top of distroless for Linux, alone for macOS.
     layer = manifest["layers"][-1]["digest"]
-    with tarfile.open(fileobj=io.BytesIO(registry.get(f"blobs/{layer}", layer)), mode="r:*") as tar:
-        member = tar.getmember(BINARY)
-        data = tar.extractfile(member).read()
+    with tarfile.open(fileobj=io.BytesIO(registry.get("blobs", layer)), mode="r:*") as tar:
+        data = tar.extractfile(tar.getmember(BINARY)).read()
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(f".{os.getpid()}")
     partial.write_bytes(data)
-    partial.chmod(partial.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    partial.chmod(0o755)
     partial.replace(path)
 
 
 class Registry:
     """Anonymous reads of one public repository, as `docker pull` does them."""
 
-    def __init__(self, name: str):
-        host, _, repo = name.partition("/")
-        self.name = name
-        self.base = f"https://{host}/v2/{repo.rsplit(':', 1)[0]}"
+    def __init__(self, ref: ImageRef):
+        self.name = f"{ref.registry}/{ref.repo}"
+        self.base = f"https://{ref.registry}/v2/{ref.repo}"
         self.token: str | None = None
 
-    def get_json(self, path: str, digest: str, accept: tuple[str, ...]) -> dict:
-        return json.loads(self.get(path, digest, accept))
+    def get_json(self, kind: str, digest: str, accept: tuple[str, ...]) -> dict:
+        return json.loads(self.get(kind, digest, accept))
 
-    def get(self, path: str, digest: str, accept: tuple[str, ...] = ()) -> bytes:
-        """`path`'s body, checked against `digest`."""
-        body = self.fetch(f"{self.base}/{path}", accept)
+    def get(self, kind: str, digest: str, accept: tuple[str, ...] = ()) -> bytes:
+        """The manifest or blob (`kind`) named by `digest`, checked against it."""
+        body = self.fetch(f"{self.base}/{kind}/{digest}", accept)
         if f"sha256:{hashlib.sha256(body).hexdigest()}" != digest:
-            raise click.ClickException(f"{self.name}: {path} does not match its digest")
+            raise click.ClickException(f"{self.name}: {kind}/{digest} does not match its digest")
         return body
 
     def fetch(self, url: str, accept: tuple[str, ...]) -> bytes:

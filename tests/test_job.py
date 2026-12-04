@@ -58,12 +58,8 @@ def test_copy_in_job(api, monkeypatch, capsys):
     assert copy_in_job("helper:test", OP, "hf_x", login) == DIGEST
     assert fake.token == "hf_x"
     assert fake.run["image"] == "helper:test"
-    assert fake.run["command"] == ["/hf-container-helper", *OP]
-    assert fake.run["env"] == {
-        "HF_XET_HIGH_PERFORMANCE": "1",
-        "HF_CONTAINER_HOSTLESS": "1",
-        "HF_XET_CACHE": "/tmp/hf-xet",
-    }
+    assert fake.run["command"] == ["/hf-container-helper", "--hostless", *OP]
+    assert fake.run["env"] == {"HF_XET_HIGH_PERFORMANCE": "1", "HF_XET_CACHE": "/tmp/hf-xet"}
     assert fake.run["secrets"] == {"HF_TOKEN": "hf_x", "HF_CONTAINER_SOURCE_LOGIN": json.dumps(login)}
     err = capsys.readouterr().err
     assert "https://huggingface.co/jobs/alice/j1" in err and "a warning" in err and DIGEST not in err

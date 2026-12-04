@@ -69,6 +69,8 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler musl-tools
       - if: runner.os == 'macOS'
         run: brew install protobuf
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
       - run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path helper/Cargo.toml
       # The helper image's build context: hf-container-helper-<os>-<arch>.
       - run: cp "helper/target/${{ matrix.target }}/release/hf-container-helper" "hf-container-helper-${{ matrix.platform }}"
