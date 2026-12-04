@@ -66,7 +66,7 @@ def native(env: dict[str, str]) -> dict[str, str]:
 
 
 class Helper:
-    """Runs helper containers against one daemon's image store, or none (`copy`, `delete`)."""
+    """Runs helper containers against one daemon's image store, or none (`copy`, `remove`)."""
 
     def __init__(self, daemon: Daemon | None, network: str = "host", env: dict[str, str] | None = None):
         self.image = os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
