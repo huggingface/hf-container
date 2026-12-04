@@ -25,12 +25,12 @@ if [[ -z "$bin" && "${DOCKER_BUILD:-0}" == 1 ]]; then
     docker run --rm -i -v hf-container-helper-cargo:/usr/local/cargo/registry -v hf-container-helper-target:/src/target \
       rust:1-alpine sh -c \
       'apk add -q musl-dev protoc protobuf-dev >&2 && tar -C /src -xf - && cd /src &&
-       cargo build -q --release --locked >&2 && cat target/release/hf-container-helper' >"$ctx/hf-container-helper-$arch"
+       cargo build -q --release --locked >&2 && cat target/release/hf-container-helper' >"$ctx/hf-container-helper-linux-$arch"
 elif [[ -z "$bin" ]]; then
   cargo build --release --locked --target "$target" --manifest-path "$root/helper/Cargo.toml"
   bin="${CARGO_TARGET_DIR:-$root/helper/target}/$target/release/hf-container-helper"
 fi
-[[ -z "$bin" ]] || cp "$bin" "$ctx/hf-container-helper-$arch"
-chmod +x "$ctx/hf-container-helper-$arch"
+[[ -z "$bin" ]] || cp "$bin" "$ctx/hf-container-helper-linux-$arch"
+chmod +x "$ctx/hf-container-helper-linux-$arch"
 docker build -q --platform "linux/$arch" -t "$image" -f "$root/helper/Dockerfile" "$ctx" >/dev/null
 echo "built $image: export HF_CONTAINER_HELPER_IMAGE=$image"

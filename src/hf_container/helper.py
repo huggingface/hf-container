@@ -36,6 +36,11 @@ FORWARDED = (
 """Settings the helper inherits, passed by name so values stay off the command line."""
 
 
+def forwarded(name: str) -> bool:
+    """Whether the helper inherits the setting `name`."""
+    return name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE")
+
+
 class Failed(Exception):
     """The helper exited with this code, after reporting its error."""
 
@@ -89,9 +94,7 @@ class Helper:
             mount = f"type=bind,src={src},dst={LAYOUT}"
             cmd += ["--mount", mount if layout.writable else f"{mount},readonly"]
         cmd += ["-v", f"{volume}:{CACHE_DIR}", "-e", f"HF_XET_CACHE={CACHE_DIR}"]
-        for name in sorted(os.environ):
-            if name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE"):
-                cmd += ["-e", name]
+        cmd += [a for name in sorted(os.environ) if forwarded(name) for a in ("-e", name)]
         for name, value in sorted(self.env.items()):
             cmd += ["-e", f"{name}={value}"]
         cmd.append(self.image)
@@ -140,6 +143,21 @@ class Helper:
         """Runs `op` to completion, drawing its progress; returns its result."""
         with self.start(op, token, layout, Progress(), lines) as running:
             return running.result(running.wait())
+
+
+class NativeHelper(Helper):
+    """The helper binary run on this machine, without Docker: for `copy`, which needs no image store. It
+    inherits the environment, settings and Xet cache included."""
+
+    def __init__(self, binary: Path):
+        super().__init__(None)
+        self.binary = binary
+
+    def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
+        return [str(self.binary), *op]
+
+    def fetch(self) -> None:
+        pass
 
 
 class Running:

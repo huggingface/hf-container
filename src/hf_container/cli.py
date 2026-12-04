@@ -11,9 +11,10 @@ from pathlib import Path
 
 import click
 
-from . import docker
+from . import docker, native
 from .docker import Builder, Daemon
-from .helper import LAYOUT, Failed, Helper, Layout
+from .helper import LAYOUT, Failed, Helper, Layout, NativeHelper
+from .job import copy_in_job
 from .reference import HF_REGISTRY, ImageRef, gets_hf_token, source_registry
 
 BUILD_FLAGS = ("--push", "--load", "--output", "-o")
@@ -211,9 +212,14 @@ def push(token: str | None, image: str, source: str | None, preserve_digests: bo
     is_flag=True,
     help="Push blobs and manifests as the source has them: same digests, compressed layers don't dedupe.",
 )
+@click.option(
+    "--job",
+    is_flag=True,
+    help="Copy in a Hugging Face Job instead of on this machine (the source's login goes as a Job secret).",
+)
 @click.pass_obj
-def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> None:
-    """Copy an image from any registry to IMAGE, every platform, without pulling it into Docker.
+def copy(token: str | None, source: str, image: str, preserve_digests: bool, job: bool) -> None:
+    """Copy an image from any registry to IMAGE, every platform, without Docker.
 
     SOURCE is named as for `docker pull` (e.g. `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app`). A private
     SOURCE needs `docker login <registry>` first: copy reads it with the login Docker saved (on cr.hf.co,
@@ -226,8 +232,15 @@ def copy(token: str | None, source: str, image: str, preserve_digests: bool) -> 
     op = ["copy", *(["--preserve-digests"] if preserve_digests else []), "--", source, str(ref)]
     registry = source_registry(source)
     login = {} if gets_hf_token(registry) else docker.login(registry)
-    # Nothing to read from or write to Docker's store: no containerd socket, any image store.
-    click.echo(Helper(None).run(op, hf_token(token), lines=(json.dumps(login),))["digest"])
+    if job:
+        click.echo(copy_in_job(Helper(None).image, op, hf_token(token), login))
+        return
+    try:
+        helper = NativeHelper(native.binary())
+    except native.Unavailable as e:
+        click.echo(f"{e}: copying through Docker", err=True)
+        helper = Helper(None)
+    click.echo(helper.run(op, hf_token(token), lines=(json.dumps(login),))["digest"])
 
 
 @cli.command()

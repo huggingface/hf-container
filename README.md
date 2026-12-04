@@ -8,7 +8,8 @@ $ hf containers create acme/app [--private]           # the repository, once, be
 $ hf containers build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
 $ hf containers tag app cr.hf.co/acme/app:v2           # name a local image, like docker tag
 $ hf containers push cr.hf.co/acme/app:v2              # an image already in your Docker store
-$ hf containers copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
+$ hf containers copy busybox cr.hf.co/acme/busybox     # from any registry, without Docker; private ones after docker login
+$ hf containers copy --job vllm/vllm-openai cr.hf.co/acme/vllm   # the same, in a Hugging Face Job
 $ hf containers pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
 $ hf containers run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
 $ hf containers remove cr.hf.co/acme/app:v2            # the tag (rm for short); the image stays, by digest
@@ -59,25 +60,31 @@ and a named volume for the Xet caches. `build` runs it in BuildKit's network and
 The same path covers rootful and rootless Docker on Linux, and Docker in a macOS VM (tested with
 Docker Desktop and Lima).
 
+`copy` needs no Docker: it runs the helper binary on your machine, downloaded on first use from the
+pinned helper image (whose index also holds macOS binaries) into `$HF_HOME/hf-container/helper`, each
+step checked against its digest. `copy --job` runs it in a [Hugging Face Job](https://huggingface.co/docs/huggingface_hub/guides/jobs)
+on the helper image instead: the bytes never go through your machine. The Job gets the token, and the
+source's Docker login if any, as secrets; it stops after 2 hours.
+
 OCI layouts (`pull -o`, `push --from oci:<dir>`) are bind-mounted into the helper: on macOS the
 directory must be shared with the VM, and writable for `pull -o`.
 
-The Hugging Face token goes on the helper's stdin, never on a command line, in its environment or in
-its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no other registry unless
+The Hugging Face token goes on the helper's stdin, never on a command line or in its logs (in a Job,
+it is the `HF_TOKEN` secret). The helper sends it to cr.hf.co's token endpoint on the Hub, and to no other registry unless
 `HF_CONTAINER_TOKEN_REGISTRIES` lists it.
 
 ## Requirements
 
-- Docker with the [containerd image store](https://docs.docker.com/engine/storage/containerd/)
+- For every command but `copy`: Docker with the [containerd image store](https://docs.docker.com/engine/storage/containerd/)
   (the default for new Docker 29 installs), rootful or rootless, on Linux or in a macOS VM. The
-  classic graphdriver store (except for `copy`) and Windows are not supported.
+  classic graphdriver store and Windows are not supported.
 - For `build`: the `docker` builder driver, or a `docker-container` builder.
 - A Hugging Face token with access to the image's repository: `hf auth login`, `HF_TOKEN`, or
   `--token`. Pushes need the repository to exist: `hf containers create`, the
   [Hub](https://huggingface.co/new-container) or its API create it.
 - The helper image, pulled on first use without registry credentials:
-  `cr.hf.co/huggingface/hf-container-helper` (public, linux/amd64 and linux/arm64), pinned by digest
-  for each version.
+  `cr.hf.co/huggingface/hf-container-helper` (public, linux/amd64 and linux/arm64, plus the darwin
+  binaries `copy` runs), pinned by digest for each version.
 
 ## Configuration
 
@@ -87,7 +94,9 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
 | `HF_CONTAINER_CONCURRENCY` | 6 | blobs transferred at once, across an image's platforms; also manifests fetched and put at once |
 | `HF_CONTAINER_CHUNK_CACHE_BYTES` | 0 (off) | Xet chunk cache for pulls, in bytes: re-pulls of rebuilt layers get cheaper, cold pulls slower |
 | `HF_CONTAINER_CACHE_VOLUME` | `hf-container-cache` | named volume for the helper's Xet caches |
-| `HF_CONTAINER_HELPER_IMAGE` | pinned for each version | the helper image |
+| `HF_CONTAINER_HELPER_IMAGE` | pinned for each version | the helper image (also the image of `copy --job`) |
+| `HF_CONTAINER_HELPER_BIN` | downloaded from the helper image | the helper binary `copy` runs |
+| `HF_CONTAINER_HOSTLESS` | | `1`: the helper reads `HF_TOKEN` and `HF_CONTAINER_SOURCE_LOGIN` instead of stdin, and runs to the end (how `copy --job` runs it) |
 | `HF_CONTAINER_CONTAINERD_ADDRESS` | from `docker info` | containerd's socket, on the daemon's host |
 | `HF_CONTAINER_INSECURE_REGISTRIES` | | comma-separated `host:port` served over plain HTTP (loopback always is) |
 | `HF_CONTAINER_TOKEN_REGISTRIES` | | comma-separated `host:port` that get the Hugging Face token besides cr.hf.co (dev registries), at an https token endpoint, or any for a plain-HTTP registry |
