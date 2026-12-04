@@ -112,27 +112,38 @@ def create(
 
 
 @cli.command(context_settings={"ignore_unknown_options": True})
-@click.option("-t", "--tag", required=True, help="Image to build and push: <registry>/<namespace>/<name>[:<tag>].")
+@click.option(
+    "-t",
+    "--tag",
+    "tags",
+    multiple=True,
+    required=True,
+    help="Image to build and push: <registry>/<namespace>/<name>[:<tag>] (repeatable for the same repository).",
+)
 @click.argument("args", nargs=-1, type=click.UNPROCESSED)
 @click.pass_obj
-def build(token: str | None, tag: str, args: tuple[str, ...]) -> None:
+def build(token: str | None, tags: tuple[str, ...], args: tuple[str, ...]) -> None:
     """Build with `docker buildx build` and push: no gzip, only new chunks are uploaded.
 
     ARGS go to `docker buildx build` (context, -f, --platform, --build-arg...).
     """
     if own := next((a for a in args if a.split("=")[0] in BUILD_FLAGS), None):
         raise click.ClickException(f"{own} is set by hf containers build")
-    image = ImageRef.parse(tag)
+    images = list({ref.tagged(): ref for ref in (ImageRef.parse(t) for t in tags)}.values())
+    first = images[0]
+    if any((i.registry, i.repo) != (first.registry, first.repo) for i in images[1:]):
+        raise click.ClickException("all -t/--tag values must target the same repository")
     start = time.monotonic()
     with ThreadPoolExecutor(2) as pool:
         detecting = pool.submit(Daemon.detect), pool.submit(Builder.detect, list(args))
         daemon, builder = (f.result() for f in detecting)
-    serve = ["serve", f"{image.registry}/{image.repo}"]
+    serve = ["serve", f"{first.registry}/{first.repo}"]
     with Helper(daemon, builder.network).start(serve, hf_token(token)) as helper:
         endpoint = json.loads(helper.line())
-        gw_name = f"{endpoint['addr']}/{image.repo}:{image.tag_or_latest()}"
+        gw_names = [f"{endpoint['addr']}/{i.repo}:{i.tag_or_latest()}" for i in images]
+        name = f'"name={",".join(gw_names)}"' if len(gw_names) > 1 else f"name={gw_names[0]}"
         output = (
-            f"type=image,name={gw_name},push=true,registry.insecure=true,"
+            f"type=image,{name},push=true,registry.insecure=true,"
             "compression=uncompressed,force-compression=true,oci-mediatypes=true"
         )
         with docker.credentials(endpoint["addr"], endpoint["auth"]) as env:
@@ -140,14 +151,19 @@ def build(token: str | None, tag: str, args: tuple[str, ...]) -> None:
         summary = helper.result(helper.stop())
     if code != 0:
         raise click.ClickException(f"docker buildx build failed (exit code {code})")
-    digest = next((d for r, d in reversed(summary["pushed"]) if r == image.tag_or_latest()), None)
-    if digest is None:
-        raise click.ClickException("the build pushed no image")
-    if docker.image_exists(gw_name):
-        docker.quiet(["image", "tag", gw_name, image.tagged()])
-        docker.quiet(["image", "rm", gw_name])
+    pushed = dict(summary["pushed"])
+    if missing := [i.tagged() for i in images if i.tag_or_latest() not in pushed]:
+        if len(missing) == len(images):
+            raise click.ClickException("the build pushed no image")
+        raise click.ClickException(f"the build did not push {', '.join(missing)}")
+    digest = pushed[first.tag_or_latest()]
+    for image, gw_name in zip(images, gw_names, strict=True):
+        if docker.image_exists(gw_name):
+            docker.quiet(["image", "tag", gw_name, image.tagged()])
+            docker.quiet(["image", "rm", gw_name])
+    names = ", ".join(i.tagged() for i in images)
     click.echo(
-        f"built and pushed {image.tagged()} ({digest[:19]}) in {time.monotonic() - start:.1f}s: "
+        f"built and pushed {names} ({digest[:19]}) in {time.monotonic() - start:.1f}s: "
         f"{summary['blobs_uploaded']} blobs uploaded ({human_bytes(summary['bytes_new'])} new after dedup), "
         f"{summary['blobs_skipped']} already there",
         err=True,
