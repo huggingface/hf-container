@@ -87,7 +87,7 @@ impl Login {
             return Ok(None);
         }
         // Without serde's message: it can quote the value.
-        let login: Self = serde_json::from_str(line).map_err(|_| anyhow!("invalid registry login on stdin"))?;
+        let login: Self = serde_json::from_str(line).map_err(|_| anyhow!("invalid registry login"))?;
         Ok((login.identitytoken.is_some() || !login.username.is_empty()).then_some(login))
     }
 
@@ -382,7 +382,7 @@ mod tests {
         let token = Login::parse(r#"{"username":"<token>","identitytoken":"refresh"}"#).unwrap().unwrap();
         assert_eq!(token.identitytoken.as_deref(), Some("refresh"));
         let err = Login::parse(r#"{"username":"octo","password":12345678}"#).unwrap_err().to_string();
-        assert_eq!(err, "invalid registry login on stdin");
+        assert_eq!(err, "invalid registry login");
         assert_eq!(format!("{:?}", login()), r#"Login { username: "octo", .. }"#);
     }
 

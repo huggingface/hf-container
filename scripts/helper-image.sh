@@ -33,4 +33,4 @@ fi
 [[ -z "$bin" ]] || cp "$bin" "$ctx/hf-container-helper-linux-$arch"
 chmod +x "$ctx/hf-container-helper-linux-$arch"
 docker build -q --platform "linux/$arch" -t "$image" -f "$root/helper/Dockerfile" "$ctx" >/dev/null
-echo "built $image: export HF_CONTAINER_HELPER_IMAGE=$image"
+echo "built $image: export HF_CONTAINER_HELPER_IMAGE=$image (copy runs a binary: export HF_CONTAINER_HELPER_BIN=<its path>)"

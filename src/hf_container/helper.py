@@ -1,8 +1,8 @@
-"""The helper container: the Linux `hf-container-helper` that the CLI runs next to the Docker daemon (in
+"""The helper: the `hf-container-helper` that the CLI runs as a container next to the Docker daemon (in
 its VM on macOS, in rootlesskit's namespace for rootless Docker), where containerd's socket and
-BuildKit's network are local. The HF token is the first line of its stdin; for `copy`, the second is
-the source registry's Docker login (JSON). The next line, or EOF, stops it. It prints its results as
-JSON lines."""
+BuildKit's network are local, or as a binary on this machine for `copy`. The HF token is the first line
+of its stdin; for `copy`, the second is the source registry's Docker login (JSON). The next line, or EOF,
+stops it. It prints its results as JSON lines."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import click
 from ._pin import HELPER_IMAGE
 from .docker import Daemon, anonymous, image_exists
 from .progress import Progress
+from .reference import ImageRef
 
 CACHE_VOLUME = "hf-container-cache"
 """Named volume holding the Xet caches (`HF_CONTAINER_CACHE_VOLUME` overrides)."""
@@ -73,6 +74,18 @@ def native(env: dict[str, str]) -> dict[str, str]:
 
 def helper_image() -> str:
     return os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
+
+
+def pinned_helper_image() -> ImageRef:
+    """The helper image, refused unless pinned by digest: what native `copy` downloads and `copy --job` runs,
+    handing it the token."""
+    image = helper_image()
+    if "@" not in image:
+        raise click.ClickException(
+            f"the helper image {image} is not pinned by digest (<image>@sha256:…); "
+            "for copy, HF_CONTAINER_HELPER_BIN runs a local helper binary"
+        )
+    return ImageRef.parse(image)
 
 
 class Helper:
@@ -150,10 +163,15 @@ class Helper:
                 encoding="utf-8",
                 errors="replace",
             )
-        except FileNotFoundError as e:
+        except OSError as e:
             if self.binary:
-                raise click.ClickException(f"failed to run {self.binary}") from e
-            raise click.ClickException("failed to run docker (is Docker installed?)") from e
+                raise click.ClickException(
+                    f"failed to run {self.binary}: {e.strerror or e}. Set HF_HOME to a writable filesystem "
+                    "that allows executables, or HF_CONTAINER_HELPER_BIN to a helper binary for this machine"
+                ) from e
+            if isinstance(e, FileNotFoundError):
+                raise click.ClickException("failed to run docker (is Docker installed?)") from e
+            raise click.ClickException(f"failed to run docker: {e}") from e
         running = Running(proc, progress)
         for line in (token or "", *lines):
             running.send(line)
@@ -166,7 +184,7 @@ class Helper:
 
 
 class Running:
-    """A helper container at work; leaving its `with` block stops it."""
+    """A helper at work; leaving its `with` block stops it."""
 
     def __init__(self, proc: subprocess.Popen, progress: Progress | None = None):
         self.proc = proc
@@ -200,7 +218,7 @@ class Running:
         line = self.proc.stdout.readline()
         if not line:
             self.exit()
-            raise click.ClickException("the helper container stopped early")
+            raise click.ClickException("the helper stopped early")
         return line.rstrip("\n")
 
     def stop(self) -> list[str]:
@@ -259,5 +277,5 @@ class Running:
         if code == 125:
             raise click.ClickException("Docker could not start the helper container: see its error above")
         if code < 0:
-            raise click.ClickException("the helper container was killed")
+            raise click.ClickException("the helper was killed")
         raise Failed(code)

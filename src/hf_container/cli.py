@@ -1,4 +1,4 @@
-"""`hf containers`: the commands. The data plane runs in the helper container (see `helper`)."""
+"""`hf containers`: the commands. The data plane runs in the helper, a container or a binary (see `helper`)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import click
 
 from . import docker
 from .docker import Builder, Daemon
-from .helper import LAYOUT, Failed, Helper, Layout, helper_image
+from .helper import LAYOUT, Failed, Helper, Layout, pinned_helper_image
 from .job import copy_in_job
 from .reference import HF_REGISTRY, ImageRef, gets_hf_token, source_registry
 
@@ -233,12 +233,12 @@ def copy(token: str | None, source: str, image: str, preserve_digests: bool, job
     registry = source_registry(source)
     login = {} if gets_hf_token(registry) else docker.login(registry)
     if job:
-        click.echo(copy_in_job(helper_image(), op, hf_token(token), login))
+        click.echo(copy_in_job(str(pinned_helper_image()), op, hf_token(token), login))
         return
     from . import native
 
     try:
-        helper = Helper(None, binary=native.binary(helper_image()))
+        helper = Helper(None, binary=native.binary())
     except native.Unavailable as e:
         click.echo(f"{e}: copying through Docker", err=True)
         helper = Helper(None)

@@ -45,7 +45,12 @@ def copy_in_job(image: str, op: list[str], token: str | None, login: dict[str, s
     except KeyboardInterrupt:
         click.echo(f"\nThe Job goes on: hf jobs logs -f {ref} to follow it, hf jobs cancel {ref} to stop it", err=True)
         raise
-    if final.status.stage != JobStage.COMPLETED or digest is None:
+    stage = getattr(final.status.stage, "value", final.status.stage)
+    if stage != JobStage.COMPLETED.value:
         message = f": {final.status.message}" if final.status.message else ""
-        raise click.ClickException(f"the copy Job {job.url} ended {final.status.stage}{message}")
+        raise click.ClickException(f"the copy Job {job.url} ended {stage}{message}")
+    if digest is None:
+        raise click.ClickException(
+            f"the copy Job {job.url} completed, but its logs gave no digest: see hf jobs logs {ref}"
+        )
     return digest

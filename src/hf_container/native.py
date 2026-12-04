@@ -1,7 +1,8 @@
 """The helper binary, run on this machine without Docker (`copy`). It comes from the helper image, whose
 index also lists darwin/amd64 and darwin/arm64 entries holding only the binary: Docker never picks them,
 this module does. Each step is checked against the digest that names it, from the pinned index down to
-the layer. Imported by `copy` only: urllib and tarfile stay out of the other commands' startup."""
+the layer, and the cached binary is run only while no other user can replace it. Imported by `copy`
+only: tarfile stays out of the other commands' startup."""
 
 from __future__ import annotations
 
@@ -13,22 +14,25 @@ import platform
 import re
 import sys
 import tarfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 import click
+import httpx2
+from huggingface_hub.errors import OfflineModeIsEnabled
+from huggingface_hub.utils import get_session
 
+from .helper import pinned_helper_image
 from .reference import ImageRef
 
 BINARY = "hf-container-helper"
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 TIMEOUT = 60
+"""Seconds per request: the session has no timeout of its own."""
 
 
 class Unavailable(Exception):
-    """The helper image has no binary for this platform."""
+    """No helper binary for this machine: none in the image for its platform, or the download failed."""
 
 
 def this_platform() -> tuple[str, str]:
@@ -36,20 +40,20 @@ def this_platform() -> tuple[str, str]:
     return sys.platform, {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
 
 
-def binary(image: str) -> Path:
-    """The helper binary: HF_CONTAINER_HELPER_BIN, else `image`'s, downloaded once into the cache."""
+def binary() -> Path:
+    """The helper binary: HF_CONTAINER_HELPER_BIN, else the helper image's, downloaded once into the cache."""
     if local := os.environ.get("HF_CONTAINER_HELPER_BIN"):
-        return Path(local)
-    if "@" not in image:
-        raise click.ClickException(
-            f"{image} is not pinned by digest: set HF_CONTAINER_HELPER_BIN to run a local helper"
-        )
-    ref = ImageRef.parse(image)
+        # Absolute: a bare name would be looked up on PATH.
+        return Path(local).absolute()
+    ref = pinned_helper_image()
     os_name, arch = this_platform()
-    path = cache_dir() / f"{ref.digest.removeprefix('sha256:')}-{os_name}-{arch}" / BINARY
+    root = cache_dir()
+    path = root / f"{ref.digest.removeprefix('sha256:')}-{os_name}-{arch}" / BINARY
     if not path.is_file():
         click.echo(f"Downloading the helper for {os_name}/{arch} from {ref}", err=True)
         install(Registry(ref), ref.digest, os_name, arch, path)
+    for p in (root.parent, root, path.parent, path):
+        trusted(p)
     return path
 
 
@@ -57,6 +61,16 @@ def cache_dir() -> Path:
     from huggingface_hub import constants
 
     return Path(constants.HF_HOME) / "hf-container" / "helper"
+
+
+def trusted(path: Path) -> None:
+    """Refuses `path` when another user could replace the binary it holds: not ours, or group/other-writable."""
+    st = path.stat()
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise click.ClickException(
+            f"{path} is not yours or is writable by others: the helper is not run from it "
+            "(remove it, or set HF_CONTAINER_HELPER_BIN)"
+        )
 
 
 def install(registry: Registry, digest: str, os_name: str, arch: str, path: Path) -> None:
@@ -71,15 +85,26 @@ def install(registry: Registry, digest: str, os_name: str, arch: str, path: Path
     layer = manifest["layers"][-1]["digest"]
     with tarfile.open(fileobj=io.BytesIO(registry.get("blobs", layer)), mode="r:*") as tar:
         data = tar.extractfile(tar.getmember(BINARY)).read()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(f".{os.getpid()}")
-    partial.write_bytes(data)
-    partial.chmod(0o755)
-    partial.replace(path)
+    try:
+        # Created owner-writable only, whatever the umask: `trusted` checks them on every run.
+        for d in reversed([path.parent, *path.parent.parents][:3]):
+            if not d.exists():
+                d.mkdir(parents=True)
+                d.chmod(0o755)
+        partial = path.with_suffix(f".{os.getpid()}")
+        partial.write_bytes(data)
+        partial.chmod(0o755)
+        partial.replace(path)
+    except OSError as e:
+        raise click.ClickException(
+            f"failed to write the helper to {path}: {e.strerror or e}. Set HF_HOME to a writable directory, "
+            "or HF_CONTAINER_HELPER_BIN to a helper binary"
+        ) from e
 
 
 class Registry:
-    """Anonymous reads of one public repository, as `docker pull` does them."""
+    """Anonymous reads of one public repository, as `docker pull` does them, through huggingface_hub's
+    session (its proxies and trust store)."""
 
     def __init__(self, ref: ImageRef):
         self.name = f"{ref.registry}/{ref.repo}"
@@ -97,29 +122,31 @@ class Registry:
         return body
 
     def fetch(self, url: str, accept: tuple[str, ...]) -> bytes:
-        request = urllib.request.Request(url, headers={"Accept": ", ".join(accept)} if accept else {})
+        headers = {"Accept": ", ".join(accept)} if accept else {}
         if self.token:
-            # Not carried over the blob redirect to the CDN.
-            request.add_unredirected_header("Authorization", f"Bearer {self.token}")
+            # The session drops it on the blob redirect to the CDN, another origin.
+            headers["Authorization"] = f"Bearer {self.token}"
+        resp = self.request(url, headers)
+        if resp.status_code == 401 and self.token is None:
+            self.token = self.anonymous_token(resp.headers.get("WWW-Authenticate", ""))
+            return self.fetch(url, accept)
+        if resp.status_code != 200:
+            raise Unavailable(f"failed to download the helper from {self.name}: HTTP {resp.status_code}")
+        return resp.content
+
+    def anonymous_token(self, challenge: str) -> str:
+        params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        if not challenge.lower().startswith("bearer ") or "realm" not in params:
+            raise Unavailable(f"failed to download the helper from {self.name}: unexpected registry challenge")
+        query = "&".join(f"{k}={params[k]}" for k in ("service", "scope") if k in params)
+        resp = self.request(f"{params['realm']}?{query}", {})
         try:
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as resp:
-                return resp.read()
-        except urllib.error.HTTPError as e:
-            if e.code == 401 and self.token is None:
-                self.token = anonymous_token(e.headers.get("WWW-Authenticate", ""), self.name)
-                return self.fetch(url, accept)
-            raise click.ClickException(f"failed to download the helper from {self.name}: HTTP {e.code}") from e
-        except urllib.error.URLError as e:
-            raise click.ClickException(f"failed to download the helper from {self.name}: {e.reason}") from e
+            return resp.json()["token"]
+        except (KeyError, ValueError) as e:
+            raise Unavailable(f"{self.name}: no anonymous registry token (HTTP {resp.status_code})") from e
 
-
-def anonymous_token(challenge: str, name: str) -> str:
-    params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
-    if not challenge.lower().startswith("bearer ") or "realm" not in params:
-        raise click.ClickException(f"{name}: unexpected registry challenge")
-    query = "&".join(f"{k}={params[k]}" for k in ("service", "scope") if k in params)
-    try:
-        with urllib.request.urlopen(f"{params['realm']}?{query}", timeout=TIMEOUT) as resp:
-            return json.load(resp)["token"]
-    except (urllib.error.URLError, KeyError, ValueError) as e:
-        raise click.ClickException(f"{name}: failed to get an anonymous registry token") from e
+    def request(self, url: str, headers: dict[str, str]) -> httpx2.Response:
+        try:
+            return get_session().get(url, headers=headers, timeout=TIMEOUT)
+        except (httpx2.HTTPError, OfflineModeIsEnabled) as e:
+            raise Unavailable(f"failed to download the helper from {self.name}: {e}") from e

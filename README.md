@@ -54,17 +54,24 @@ deduplicate chunk by chunk.
 
 ## How it runs
 
-`hf containers` is a small Python CLI that drives `docker`. The work runs in a helper container next
-to the Docker daemon: [`hf-container-helper`](helper) (Rust), with containerd's socket (except for `copy`)
+`hf containers` is a small Python CLI that drives `docker`. Except for `copy`, the work runs in a helper
+container next to the Docker daemon: [`hf-container-helper`](helper) (Rust), with containerd's socket
 and a named volume for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
 The same path covers rootful and rootless Docker on Linux, and Docker in a macOS VM (tested with
 Docker Desktop and Lima).
 
 `copy` needs no Docker: it runs the helper binary on your machine, downloaded on first use from the
 pinned helper image (whose index also holds macOS binaries) into `$HF_HOME/hf-container/helper`, each
-step checked against its digest. `copy --job` runs it in a [Hugging Face Job](https://huggingface.co/docs/huggingface_hub/guides/jobs)
+step checked against its digest. The binary runs only while no other user can replace it (yours, not
+writable by group or others). Its Xet caches are huggingface_hub's: `$HF_XET_CACHE`, else
+`$HF_HOME/xet`. When the image has no binary for your machine, or the download fails, `copy` goes
+through Docker as the other commands do. `copy --job` runs it in a [Hugging Face Job](https://huggingface.co/docs/huggingface_hub/guides/jobs)
 on the helper image instead: the bytes never go through your machine. The Job gets the token, and the
-source's Docker login if any, as secrets; it stops after 2 hours.
+source's Docker login if any, as secrets; it stops after 2 hours. Both need the helper image to be
+pinned by digest.
+
+The macOS binaries and the helper's `--hostless` mode come with the first release after 1.1.0. With an
+older pinned helper, `copy` on macOS goes through Docker, and `copy --job` fails.
 
 OCI layouts (`pull -o`, `push --from oci:<dir>`) are bind-mounted into the helper: on macOS the
 directory must be shared with the VM, and writable for `pull -o`.
@@ -109,6 +116,7 @@ $ uv run ruff check && uv run pytest                                     # the C
 $ cd helper && cargo clippy --all-targets -- -D warnings && cargo test   # the helper (needs protoc)
 $ DOCKER_BUILD=1 scripts/helper-image.sh                                 # hf-container-helper:dev, built in your daemon
 $ export HF_CONTAINER_HELPER_IMAGE=hf-container-helper:dev
+$ export HF_CONTAINER_HELPER_BIN=$PWD/helper/target/release/hf-container-helper   # what copy runs (cargo build --release)
 $ scripts/dev-install.sh                                                # `hf containers` runs this checkout
 ```
 

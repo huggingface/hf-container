@@ -6,6 +6,7 @@ import tarfile
 from pathlib import Path
 
 import click
+import httpx2
 import pytest
 
 from hf_container import native
@@ -74,25 +75,62 @@ def test_install_checks_every_digest(tmp_path: Path):
     registry.blobs[pinned] = registry.blobs[registry.index]
     with pytest.raises(click.ClickException, match="does not match its digest"):
         install(registry, pinned, "linux", "amd64", tmp_path / "bin")
-    bad = next(d for d, b in registry.blobs.items() if b == layer("hf-container-helper", b"linux binary"))
-    registry.blobs[bad] = layer("hf-container-helper", b"tampered")
-    with pytest.raises(click.ClickException, match="does not match its digest"):
-        install(registry, registry.index, "linux", "amd64", tmp_path / "bin")
+    for kind in (b'{"layers"', layer("hf-container-helper", b"linux binary")):
+        tampered = FakeRegistry()
+        target = next(d for d, b in tampered.blobs.items() if b.startswith(kind) and b"distroless" not in b)
+        tampered.blobs[target] += b" "
+        with pytest.raises(click.ClickException, match="does not match its digest"):
+            install(tampered, tampered.index, "linux", "amd64", tmp_path / "bin")
     assert not (tmp_path / "bin").exists()
 
 
-def test_binary_is_downloaded_once(monkeypatch, tmp_path: Path):
+@pytest.fixture
+def cached(monkeypatch, tmp_path: Path) -> FakeRegistry:
+    """`native.binary()` against a FakeRegistry, as darwin/arm64, with its cache in `tmp_path`."""
     registry = FakeRegistry()
     monkeypatch.delenv("HF_CONTAINER_HELPER_BIN", raising=False)
-    monkeypatch.setattr(native, "cache_dir", lambda: tmp_path)
+    monkeypatch.setenv("HF_CONTAINER_HELPER_IMAGE", f"{registry.name}:1.0.0@{registry.index}")
+    monkeypatch.setattr(native, "cache_dir", lambda: tmp_path / "helper")
     monkeypatch.setattr(native, "this_platform", lambda: ("darwin", "arm64"))
     monkeypatch.setattr(native, "Registry", lambda ref: registry)
-    image = f"{registry.name}:1.0.0@{registry.index}"
-    path = native.binary(image)
-    assert path == tmp_path / f"{registry.index.removeprefix('sha256:')}-darwin-arm64" / "hf-container-helper"
-    registry.blobs.clear()
-    assert native.binary(image) == path
+    return registry
+
+
+def test_binary_is_downloaded_once(cached: FakeRegistry, tmp_path: Path):
+    path = native.binary()
+    assert path == tmp_path / "helper" / f"{cached.index.removeprefix('sha256:')}-darwin-arm64" / "hf-container-helper"
+    assert path.read_bytes() == b"darwin binary"
+    cached.blobs.clear()
+    assert native.binary() == path
+
+
+def test_binary_needs_a_pinned_image_or_a_local_one(cached: FakeRegistry, monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("HF_CONTAINER_HELPER_IMAGE", f"{cached.name}:dev")
     with pytest.raises(click.ClickException, match="not pinned by digest"):
-        native.binary(f"{registry.name}:dev")
-    monkeypatch.setenv("HF_CONTAINER_HELPER_BIN", "/opt/helper")
-    assert native.binary(f"{registry.name}:dev") == Path("/opt/helper")
+        native.binary()
+    monkeypatch.setenv("HF_CONTAINER_HELPER_BIN", "bin/helper")
+    monkeypatch.chdir(tmp_path)
+    assert native.binary() == tmp_path / "bin" / "helper"
+
+
+def test_binary_others_can_replace_is_refused(cached: FakeRegistry):
+    path = native.binary()
+    for target in (path, path.parent):
+        target.chmod(0o775)
+        with pytest.raises(click.ClickException, match="is not yours or is writable by others"):
+            native.binary()
+        target.chmod(0o755)
+    assert native.binary() == path
+
+
+def test_a_failed_download_is_unavailable(monkeypatch):
+    class Refusing:
+        def get(self, url, **kwargs):
+            raise httpx2.ConnectError("connection refused")
+
+    monkeypatch.setattr(native, "get_session", lambda: Refusing())
+    registry = Registry(ImageRef.parse("cr.hf.co/huggingface/hf-container-helper:1.0.0"))
+    with pytest.raises(
+        Unavailable, match="failed to download the helper from cr.hf.co/huggingface/hf-container-helper"
+    ):
+        registry.get("manifests", digest(b"index"))

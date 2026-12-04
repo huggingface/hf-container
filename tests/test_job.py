@@ -1,8 +1,10 @@
 import json
+import os
 from types import SimpleNamespace
 
 import click
 import pytest
+from huggingface_hub import JobStage
 
 from hf_container.job import copy_in_job
 
@@ -40,8 +42,9 @@ def api(monkeypatch):
         monkeypatch.setattr("huggingface_hub.HfApi", fake)
         return fake
 
-    for name in ("HF_CONTAINER_LOG", "HF_XET_HIGH_PERFORMANCE", "HF_XET_CACHE"):
-        monkeypatch.delenv(name, raising=False)
+    for name in os.environ:
+        if name.startswith(("HF_CONTAINER_", "HF_XET_")):
+            monkeypatch.delenv(name)
     return install
 
 
@@ -72,9 +75,17 @@ def test_copy_in_job_sends_no_empty_login(api):
 
 
 def test_a_failed_job(api):
-    api(["error: cr.hf.co/a/b does not exist"], stage="ERROR", message="exit code 1")
+    api(["error: cr.hf.co/a/b does not exist"], stage=JobStage.ERROR, message="exit code 1")
     with pytest.raises(
         click.ClickException, match=r"the copy Job https://huggingface.co/jobs/alice/j1 ended ERROR: exit code 1$"
+    ):
+        copy_in_job("helper:test", OP, "hf_x", {})
+
+
+def test_a_completed_job_without_a_digest(api):
+    api(["Pushing cr.hf.co/a/b:1.37"], stage=JobStage.COMPLETED)
+    with pytest.raises(
+        click.ClickException, match=r"completed, but its logs gave no digest: see hf jobs logs alice/j1$"
     ):
         copy_in_job("helper:test", OP, "hf_x", {})
 
