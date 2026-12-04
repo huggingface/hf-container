@@ -27,7 +27,7 @@ elif args[:2] == ["buildx", "inspect"]:
     print("Name: default\\nDriver: docker\\n")
 elif args[:2] == ["image", "inspect"]:
     sys.exit(1)
-elif args[:1] == ["run"] and "helper:test" in args:
+elif args[:1] == ["run"] and os.environ["HF_CONTAINER_HELPER_IMAGE"] in args:
     token = sys.stdin.readline().rstrip("\\n")
     record(token=token, **({{"login": json.loads(sys.stdin.readline())}} if "copy" in args else {{}}))
     if code := int(os.environ.get("FAKE_HELPER_EXIT", "0")):
@@ -53,6 +53,13 @@ elif args[:2] == ["buildx", "build"]:
 else:
     record()
 """
+FAKE_HELPER = f"""#!{sys.executable}
+import json, os, sys
+token, login = sys.stdin.readline().rstrip("\\n"), json.loads(sys.stdin.readline())
+with open(os.environ["FAKE_DOCKER_LOG"], "a") as f:
+    f.write(json.dumps({{"args": sys.argv[1:], "native": True, "token": token, "login": login}}) + "\\n")
+print(json.dumps({{"digest": "{DIGEST}"}}))
+"""
 
 
 @pytest.fixture
@@ -62,10 +69,13 @@ def hfi(tmp_path: Path):
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(FAKE_DOCKER)
     (bin_dir / "docker").chmod(0o755)
+    (bin_dir / "helper").write_text(FAKE_HELPER)
+    (bin_dir / "helper").chmod(0o755)
     log = tmp_path / "docker.log"
     env = {k: v for k, v in os.environ.items() if not k.startswith(("HF_CONTAINER_", "HF_XET_", "BUILDX_", "DOCKER_"))}
     env |= {"PATH": f"{bin_dir}:{env['PATH']}", "FAKE_DOCKER_LOG": str(log), "HF_TOKEN": "hf_test"}
     env |= {"HF_CONTAINER_HELPER_IMAGE": "helper:test", "DOCKER_CONFIG": str(tmp_path / "no-docker-config")}
+    env |= {"HF_CONTAINER_HELPER_BIN": str(bin_dir / "helper"), "HF_HOME": str(tmp_path / "hf-home")}
 
     def run(*args: str, stdin: int = subprocess.DEVNULL, **extra_env: str):
         cli = [sys.executable, "-c", "from hf_container.cli import main; main()", *args]
@@ -78,7 +88,9 @@ def hfi(tmp_path: Path):
 
 
 def op(call: dict) -> list[str]:
-    """The helper op of a recorded `docker run`, after the image and the store options."""
+    """The helper op of a recorded `docker run`, after the image and the store options, or of a native run."""
+    if call.get("native"):
+        return call["args"]
     args = call["args"][call["args"].index("helper:test") + 1 :]
     return args[6:] if args[:1] == ["--containerd"] else args
 
@@ -162,11 +174,27 @@ def test_copy_hands_the_docker_login_over_stdin(hfi, tmp_path: Path):
     assert helper["login"] == {}
 
 
-def test_copy_needs_no_containerd(hfi):
-    info = {**INFO, "DriverStatus": [["Backing Filesystem", "extfs"]]}
-    done, (helper,) = hfi("copy", "busybox", "cr.hf.co/a/b", FAKE_DOCKER_INFO=json.dumps(info))
+def test_copy_runs_the_helper_without_docker(hfi):
+    done, calls = hfi("copy", "busybox", "cr.hf.co/a/b")
     assert done.returncode == 0, done.stderr
-    assert not any("containerd" in a for a in helper["args"])
+    assert [c.get("native") for c in calls] == [True]
+
+
+def test_copy_goes_through_docker_when_the_download_fails(hfi):
+    image = "localhost:1/acme/helper:1@" + DIGEST
+    done, (helper,) = hfi(
+        "copy", "busybox", "cr.hf.co/a/b", HF_CONTAINER_HELPER_BIN="", HF_CONTAINER_HELPER_IMAGE=image
+    )
+    assert done.returncode == 0, done.stderr
+    assert "failed to download the helper from localhost:1/acme/helper" in done.stderr
+    assert "copying through Docker" in done.stderr
+    assert helper["args"][:2] == ["run", "--rm"] and image in helper["args"]
+
+
+def test_copy_needs_a_pinned_helper_image(hfi):
+    for args in (("copy", "--job"), ("copy",)):
+        done, calls = hfi(*args, "busybox", "cr.hf.co/a/b", HF_CONTAINER_HELPER_BIN="")
+        assert done.returncode != 0 and "is not pinned by digest" in done.stderr and not calls, args
 
 
 def test_copy_refuses_a_destination_digest(hfi):

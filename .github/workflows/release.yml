@@ -44,11 +44,18 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            arch: amd64
+            platform: linux-amd64
             runner: ubuntu-24.04
           - target: aarch64-unknown-linux-musl
-            arch: arm64
+            platform: linux-arm64
             runner: ubuntu-24.04-arm
+          # The macOS binaries go in the helper image's darwin entries: the CLI runs them natively.
+          - target: aarch64-apple-darwin
+            platform: darwin-arm64
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            platform: darwin-amd64
+            runner: macos-15
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,14 +65,19 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler musl-tools
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler musl-tools
+      - if: runner.os == 'macOS'
+        run: brew install protobuf
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
       - run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path helper/Cargo.toml
-      # The helper image's build context: hf-container-helper-<arch>.
-      - run: cp "helper/target/${{ matrix.target }}/release/hf-container-helper" "hf-container-helper-${{ matrix.arch }}"
+      # The helper image's build context: hf-container-helper-<os>-<arch>.
+      - run: cp "helper/target/${{ matrix.target }}/release/hf-container-helper" "hf-container-helper-${{ matrix.platform }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: helper-${{ matrix.arch }}
-          path: hf-container-helper-${{ matrix.arch }}
+          name: helper-${{ matrix.platform }}
+          path: hf-container-helper-${{ matrix.platform }}
           if-no-files-found: error
 
   helper-image:
@@ -101,7 +113,7 @@ jobs:
         with:
           context: helper-context
           file: helper/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64,linux/arm64,darwin/arm64,darwin/amd64
           push: true
           tags: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

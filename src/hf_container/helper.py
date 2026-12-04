@@ -1,8 +1,8 @@
-"""The helper container: the Linux `hf-container-helper` that the CLI runs next to the Docker daemon (in
+"""The helper: the `hf-container-helper` that the CLI runs as a container next to the Docker daemon (in
 its VM on macOS, in rootlesskit's namespace for rootless Docker), where containerd's socket and
-BuildKit's network are local. The HF token is the first line of its stdin; for `copy`, the second is
-the source registry's Docker login (JSON). The next line, or EOF, stops it. It prints its results as
-JSON lines."""
+BuildKit's network are local, or as a binary on this machine for `copy`. The HF token is the first line
+of its stdin; for `copy`, the second is the source registry's Docker login (JSON). The next line, or EOF,
+stops it. It prints its results as JSON lines."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import click
 from ._pin import HELPER_IMAGE
 from .docker import Daemon, anonymous, image_exists
 from .progress import Progress
+from .reference import ImageRef
 
 CACHE_VOLUME = "hf-container-cache"
 """Named volume holding the Xet caches (`HF_CONTAINER_CACHE_VOLUME` overrides)."""
@@ -34,6 +36,11 @@ FORWARDED = (
     "HF_CONTAINER_LOG",
 )
 """Settings the helper inherits, passed by name so values stay off the command line."""
+
+
+def forwarded(name: str) -> bool:
+    """Whether the helper inherits the setting `name`."""
+    return name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE")
 
 
 class Failed(Exception):
@@ -65,11 +72,35 @@ def native(env: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in env.items() if k != "DOCKER_DEFAULT_PLATFORM"}
 
 
-class Helper:
-    """Runs helper containers against one daemon's image store, or none (`copy`, `remove`)."""
+def helper_image() -> str:
+    return os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
 
-    def __init__(self, daemon: Daemon | None, network: str = "host", env: dict[str, str] | None = None):
-        self.image = os.environ.get("HF_CONTAINER_HELPER_IMAGE") or HELPER_IMAGE
+
+def pinned_helper_image() -> ImageRef:
+    """The helper image, refused unless pinned by digest: what native `copy` downloads and `copy --job` runs,
+    handing it the token."""
+    image = helper_image()
+    if "@" not in image:
+        raise click.ClickException(
+            f"the helper image {image} is not pinned by digest (<image>@sha256:…); "
+            "for copy, HF_CONTAINER_HELPER_BIN runs a local helper binary"
+        )
+    return ImageRef.parse(image)
+
+
+class Helper:
+    """Runs helper containers against one daemon's image store, or none (`copy`, `remove`); with `binary`,
+    runs that helper binary on this machine instead, without Docker (`copy`)."""
+
+    def __init__(
+        self,
+        daemon: Daemon | None,
+        network: str = "host",
+        env: dict[str, str] | None = None,
+        binary: Path | None = None,
+    ):
+        self.image = helper_image()
+        self.binary = binary
         self.daemon = daemon
         self.network = network
         """`docker run --network`: BuildKit's network, or the daemon's."""
@@ -77,6 +108,8 @@ class Helper:
         """Set in the helper's environment: options that a helper older than this CLI ignores."""
 
     def command(self, op: list[str], layout: Layout | None = None) -> list[str]:
+        if self.binary:
+            return [str(self.binary), *op]
         volume = os.environ.get("HF_CONTAINER_CACHE_VOLUME") or CACHE_VOLUME
         cmd = ["docker", "run", "--rm", "-i", "--init", "--network", self.network]
         store = layout is None and self.daemon is not None
@@ -90,7 +123,7 @@ class Helper:
             cmd += ["--mount", mount if layout.writable else f"{mount},readonly"]
         cmd += ["-v", f"{volume}:{CACHE_DIR}", "-e", f"HF_XET_CACHE={CACHE_DIR}"]
         for name in sorted(os.environ):
-            if name in FORWARDED or (name.startswith("HF_XET_") and name != "HF_XET_CACHE"):
+            if forwarded(name):
                 cmd += ["-e", name]
         for name, value in sorted(self.env.items()):
             cmd += ["-e", f"{name}={value}"]
@@ -119,7 +152,8 @@ class Helper:
     ) -> Running:
         """Starts `op` and hands it the token, then `lines`; with `progress`, its stderr is printed above it."""
         try:
-            self.fetch()
+            if self.binary is None:
+                self.fetch()
             proc = subprocess.Popen(
                 self.command(op, layout),
                 env=native(dict(os.environ)),
@@ -129,8 +163,15 @@ class Helper:
                 encoding="utf-8",
                 errors="replace",
             )
-        except FileNotFoundError as e:
-            raise click.ClickException("failed to run docker (is Docker installed?)") from e
+        except OSError as e:
+            if self.binary:
+                raise click.ClickException(
+                    f"failed to run {self.binary}: {e.strerror or e}. Set HF_HOME to a writable filesystem "
+                    "that allows executables, or HF_CONTAINER_HELPER_BIN to a helper binary for this machine"
+                ) from e
+            if isinstance(e, FileNotFoundError):
+                raise click.ClickException("failed to run docker (is Docker installed?)") from e
+            raise click.ClickException(f"failed to run docker: {e}") from e
         running = Running(proc, progress)
         for line in (token or "", *lines):
             running.send(line)
@@ -143,7 +184,7 @@ class Helper:
 
 
 class Running:
-    """A helper container at work; leaving its `with` block stops it."""
+    """A helper at work; leaving its `with` block stops it."""
 
     def __init__(self, proc: subprocess.Popen, progress: Progress | None = None):
         self.proc = proc
@@ -177,7 +218,7 @@ class Running:
         line = self.proc.stdout.readline()
         if not line:
             self.exit()
-            raise click.ClickException("the helper container stopped early")
+            raise click.ClickException("the helper stopped early")
         return line.rstrip("\n")
 
     def stop(self) -> list[str]:
@@ -187,14 +228,18 @@ class Running:
 
     def wait(self) -> list[str]:
         """The rest of what the helper prints, its progress drawn."""
-        lines = []
-        for line in self.proc.stdout:
-            line = line.rstrip("\n")
-            if self.progress and line.startswith("{") and self.progress.event(Running.parse(line)):
-                continue
-            lines.append(line)
+        lines = list(Running.draw(self.proc.stdout, self.progress))
         self.exit()
         return lines
+
+    @staticmethod
+    def draw(lines: Iterable[str], progress: Progress | None) -> Iterator[str]:
+        """The helper's output lines that are not progress; progress lines are drawn on `progress`."""
+        for line in lines:
+            line = line.rstrip("\n")
+            if progress and line.startswith("{") and progress.event(Running.parse(line)):
+                continue
+            yield line
 
     def forward(self, progress: Progress) -> None:
         """Prints the helper's stderr above `progress`."""
@@ -232,5 +277,5 @@ class Running:
         if code == 125:
             raise click.ClickException("Docker could not start the helper container: see its error above")
         if code < 0:
-            raise click.ClickException("the helper container was killed")
+            raise click.ClickException("the helper was killed")
         raise Failed(code)

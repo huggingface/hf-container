@@ -50,7 +50,12 @@ jobs:
   helper-clippy-test:
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The release puts a macOS helper in the image, which `copy` runs natively.
+        runner: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: helper
@@ -63,7 +68,12 @@ jobs:
           toolchain: stable
           components: clippy
       # containerd's protos are compiled at build time.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q protobuf-compiler
+      - if: runner.os == 'macOS'
+        run: brew install protobuf
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: helper
@@ -71,3 +81,4 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+

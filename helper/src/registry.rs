@@ -394,12 +394,11 @@ impl Registry {
         let resp = self.send(|c| c.get(&url)).await?;
         if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::BAD_REQUEST {
             let body = resp.text().await.unwrap_or_default();
-            if let Some((code, message)) = oci_error(&body)
-                && code == "NAME_UNKNOWN"
-            {
-                return Err(self.missing(message));
+            match oci_error(&body) {
+                Some((code, message)) if code == "NAME_UNKNOWN" => return Err(self.missing(message)),
+                Some((_, message)) => bail!("{}: {message}", self.name),
+                None => bail!("this registry does not support Xet transfers"),
             }
-            bail!("this registry does not support Xet transfers");
         }
         let t: CasToken = self.checked(resp, "Xet token").await?.json().await?;
         self.cas_tokens.lock().await.insert(write, t.clone());
@@ -626,6 +625,14 @@ mod tests {
     async fn a_registry_without_xet_says_so() {
         let err = registry(StatusCode::NOT_FOUND, "404 page not found").await.xet_token(true).await.unwrap_err();
         assert!(err.to_string().contains("does not support Xet transfers"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_registry_error_says_why() {
+        let body = r#"{"errors":[{"code":"NAME_INVALID","message":"repository name \"Acme/app\" is invalid"}]}"#;
+        let registry = registry(StatusCode::BAD_REQUEST, body).await;
+        let err = registry.xet_token(true).await.unwrap_err().to_string();
+        assert_eq!(err, format!("{}: repository name \"Acme/app\" is invalid", registry.name));
     }
 
     /// A loopback registry whose manifest `DELETE` answers `status` with `body`.
