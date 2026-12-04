@@ -1,2 +1,2 @@
 # The helper image this version runs, pinned by digest by scripts/release.sh.
-HELPER_IMAGE = "cr.hf.co/huggingface/hf-container-helper:0.7.2@sha256:bee010512cb2c67050f6ae3548b13f3efa1f8a2bb91c3da24ed31f82d0091483"
+HELPER_IMAGE = "cr.hf.co/huggingface/hf-container-helper:0.8.0@sha256:d470b324d401b51330a4b2f4cf095964847aee20ae687cc69cd1f72fd749b7ae"
