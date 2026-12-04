@@ -21,7 +21,16 @@ BUILD_FLAGS = ("--push", "--load", "--output", "-o")
 PASSTHROUGH = {"ignore_unknown_options": True, "allow_interspersed_args": False}
 
 
-@click.group()
+class Commands(click.Group):
+    """The commands, and their aliases."""
+
+    ALIASES = {"rm": "remove"}
+
+    def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        return super().get_command(ctx, self.ALIASES.get(cmd_name, cmd_name))
+
+
+@click.group(cls=Commands)
 @click.option(
     "--token",
     help="Hugging Face token (default: HF_TOKEN, then the token `hf auth login` saved). "
@@ -263,29 +272,80 @@ def tag(source: str, target: str) -> None:
 
 
 @cli.command()
-@click.argument("image")
+@click.argument("images", metavar="IMAGE...", nargs=-1, required=True)
+@click.option(
+    "--image", "with_image", is_flag=True, help="After each tag, remove its image too, unless still referenced."
+)
 @click.pass_obj
-def delete(token: str | None, image: str) -> None:
-    """Delete an image from the registry by digest, once no tag references it."""
-    ref = ImageRef.parse(image)
-    if not ref.digest:
-        raise click.ClickException(f"{image}: delete takes a digest (remove tags with hf containers untag)")
-    digest = Helper(Daemon.detect()).run(["delete", str(ref)], hf_token(token))["digest"]
-    click.echo(f"deleted {ref.registry}/{ref.repo}@{digest}", err=True)
-    click.echo(digest)
+def remove(token: str | None, images: tuple[str, ...], with_image: bool) -> None:
+    """Remove tags or images from the registry (alias: rm).
+
+    IMAGE is a tag, `<registry>/<namespace>/<name>:<tag>`, or an image, `…@<digest>`. Removing a tag
+    keeps its image, by digest; --image removes it too, unless another tag or an index references it.
+    An image is removed once no tag or index references it. IMAGEs are removed in order, past
+    failures; the exit code is 1 when any failed.
+    """
+    refs = [removable(image, with_image) for image in images]
+    op = ["remove", *map(str, refs), *(["--image"] if with_image else [])]
+    # Nothing to read from or write to Docker's store: no containerd socket, any image store.
+    removed = Helper(None).run(op, hf_token(token))["removed"]
+    failed = False
+    for ref, r in zip(refs, removed, strict=True):
+        if error := r.get("error"):
+            click.echo(f"error: {error}", err=True)
+            failed = True
+            continue
+        by_digest = f"{ref.registry}/{ref.repo}@{r['digest']}"
+        if ref.digest:
+            click.echo(f"removed {by_digest}", err=True)
+        elif with_image and not r.get("kept"):
+            click.echo(f"removed tag {ref} and its image {by_digest}", err=True)
+        else:
+            click.echo(f"removed tag {ref}; the image stays as {by_digest}", err=True)
+            if kept := r.get("kept"):
+                click.echo(f"warning: {kept}", err=True)
+        click.echo(r["digest"])
+    if failed:
+        sys.exit(1)
 
 
 @cli.command()
-@click.argument("image")
+@click.argument("repo")
+@click.option("-y", "--yes", is_flag=True, help="Delete without asking.")
+@click.option("--missing-ok", is_flag=True, help="Succeed when the repository does not exist.")
 @click.pass_obj
-def untag(token: str | None, image: str) -> None:
-    """Remove a tag from the registry; the image stays, by digest, until deleted."""
-    ref = ImageRef.parse(image)
-    if not ref.tag or ref.digest:
-        raise click.ClickException(f"{image}: expected <registry>/<namespace>/<name>:<tag>")
-    digest = Helper(Daemon.detect()).run(["untag", str(ref)], hf_token(token))["digest"]
-    click.echo(f"untagged {ref.tagged()}; the image stays as {ref.registry}/{ref.repo}@{digest}", err=True)
-    click.echo(digest)
+def delete(token: str | None, repo: str, yes: bool, missing_ok: bool) -> None:
+    """Delete a container repository from the Hub, with all its images. Asks first, unless --yes.
+
+    REPO is <namespace>/<name>, or the image name cr.hf.co/<namespace>/<name>. Tags and images are
+    removed with `hf containers remove`.
+    """
+    from huggingface_hub import constants
+    from huggingface_hub.errors import HfHubHTTPError
+    from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_status
+
+    if "@" in repo or ":" in repo.rpartition("/")[2]:
+        image = repo if repo.lower().startswith(f"{HF_REGISTRY}/") else f"{HF_REGISTRY}/{repo}"
+        raise click.ClickException(f"{repo} is an image: to remove a tag or an image: hf containers remove {image}")
+    name = repo_name(repo)
+    if not (token := hf_token(token)):
+        raise click.ClickException("no Hugging Face token: hf auth login, HF_TOKEN or --token")
+    if not yes:
+        prompt = f"You are about to permanently delete container repository '{name}' and all its images. Proceed?"
+        if not sys.stdin.isatty():
+            raise click.ClickException(f"{prompt} Pass --yes to delete without a terminal.")
+        click.confirm(prompt, abort=True)
+    res = get_session().delete(f"{constants.ENDPOINT}/api/containers/{name}", headers=build_hf_headers(token=token))
+    if res.status_code == 404:
+        if not missing_ok:
+            raise click.ClickException(f"{name} does not exist (--missing-ok to accept it)")
+        click.echo(f"{name} does not exist", err=True)
+        return
+    try:
+        hf_raise_for_status(res)
+    except HfHubHTTPError as e:
+        raise click.ClickException(f"could not delete {name}: {e}") from None
+    click.echo(f"deleted {name}", err=True)
 
 
 def repo_name(s: str) -> str:
@@ -303,6 +363,18 @@ def parse_or_none(s: str) -> ImageRef | None:
         return ImageRef.parse(s)
     except click.ClickException:
         return None
+
+
+def removable(image: str, with_image: bool) -> ImageRef:
+    """IMAGE of `remove`: a tag, or a digest without --image."""
+    ref = ImageRef.parse(image)
+    if ref.tag and ref.digest:
+        raise click.ClickException(f"{image}: remove takes a tag or a digest, not both")
+    if not (ref.tag or ref.digest):
+        raise click.ClickException(f"{image}: remove takes <registry>/<namespace>/<name>:<tag> or @<digest>")
+    if with_image and ref.digest:
+        raise click.ClickException(f"{image}: --image goes with tags; a digest is the image")
+    return ref
 
 
 def human_bytes(n: int) -> str:

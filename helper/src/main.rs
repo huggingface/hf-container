@@ -102,11 +102,13 @@ mod tests {
         assert!(matches!(cli.op, Op::Serve { .. }));
 
         let d = format!("cr.hf.co/a/b@sha256:{}", "a".repeat(64));
-        let cli = parse(&[&store[..], &["delete", &d]].concat());
-        assert!(matches!(cli.op, Op::Delete { ref image } if *image == d));
+        let cli = parse(&["remove", &d]);
+        assert!(matches!(cli.op, Op::Remove { ref images, with_image: false } if *images == [d.clone()]));
 
-        let cli = parse(&[&store[..], &["untag", "cr.hf.co/a/b:v1"]].concat());
-        assert!(matches!(cli.op, Op::Untag { ref image } if image == "cr.hf.co/a/b:v1"));
+        let cli = parse(&["remove", "cr.hf.co/a/b:v1", &d, "--image"]);
+        assert!(
+            matches!(cli.op, Op::Remove { ref images, with_image: true } if *images == ["cr.hf.co/a/b:v1".to_string(), d.clone()])
+        );
 
         assert!(
             Cli::try_parse_from(["hf-container-helper", "pull", "x", "--platform", "p", "--owner", "0:0"]).is_err()

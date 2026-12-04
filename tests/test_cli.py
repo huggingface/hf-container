@@ -39,7 +39,7 @@ elif args[:1] == ["run"] and "helper:test" in args:
         summary = {{"pushed": [["v1", "{BUILT}"]], "blobs_uploaded": 2, "blobs_skipped": 3, "bytes_new": 1500000}}
         print(json.dumps(summary))
     else:
-        print(json.dumps({{"digest": "{DIGEST}"}}))
+        print(os.environ.get("FAKE_HELPER_RESULT") or json.dumps({{"digest": "{DIGEST}"}}))
 elif args[:2] == ["image", "tag"] and os.environ.get("FAKE_DOCKER_ERROR"):
     print(os.environ["FAKE_DOCKER_ERROR"], file=sys.stderr)
     sys.exit(1)
@@ -67,9 +67,9 @@ def hfi(tmp_path: Path):
     env |= {"PATH": f"{bin_dir}:{env['PATH']}", "FAKE_DOCKER_LOG": str(log), "HF_TOKEN": "hf_test"}
     env |= {"HF_CONTAINER_HELPER_IMAGE": "helper:test", "DOCKER_CONFIG": str(tmp_path / "no-docker-config")}
 
-    def run(*args: str, **extra_env: str):
+    def run(*args: str, stdin: int = subprocess.DEVNULL, **extra_env: str):
         cli = [sys.executable, "-c", "from hf_container.cli import main; main()", *args]
-        done = subprocess.run(cli, env=env | extra_env, capture_output=True, text=True, cwd=tmp_path)
+        done = subprocess.run(cli, env=env | extra_env, stdin=stdin, capture_output=True, text=True, cwd=tmp_path)
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
         log.unlink(missing_ok=True)
         return done, calls
@@ -229,32 +229,73 @@ def test_tag_says_what_docker_says(hfi):
     assert (done.returncode, done.stderr) == (1, f"Error: docker image tag failed: {error}\n")
 
 
-def test_delete(hfi):
-    done, (helper,) = hfi("delete", f"cr.hf.co/a/b@{DIGEST}")
+def removed(*entries: dict) -> str:
+    """What the helper's `remove` prints."""
+    return json.dumps({"removed": list(entries)})
+
+
+def test_remove_by_digest(hfi):
+    result = removed({"image": f"cr.hf.co/a/b@{DIGEST}", "digest": DIGEST, "kept": None})
+    done, (helper,) = hfi("remove", f"cr.hf.co/a/b@{DIGEST}", FAKE_HELPER_RESULT=result)
     assert (done.returncode, done.stdout) == (0, f"{DIGEST}\n"), done.stderr
-    assert done.stderr == f"deleted cr.hf.co/a/b@{DIGEST}\n"
-    assert op(helper) == ["delete", f"cr.hf.co/a/b@{DIGEST}"]
+    assert done.stderr == f"removed cr.hf.co/a/b@{DIGEST}\n"
+    assert op(helper) == ["remove", f"cr.hf.co/a/b@{DIGEST}"]
+    # Never Docker's store: no containerd socket, any image store.
+    assert not any("containerd" in a for a in helper["args"])
 
 
-def test_delete_takes_a_digest(hfi):
-    for image in ("cr.hf.co/a/b", "cr.hf.co/a/b:v1"):
-        done, calls = hfi("delete", image)
-        assert done.returncode == 1 and "delete takes a digest" in done.stderr
-        assert calls == []
+def test_remove_a_tag(hfi):
+    result = removed({"image": "cr.hf.co/a/b:v1", "digest": DIGEST, "kept": None})
+    for command in ("remove", "rm"):
+        done, (helper,) = hfi(command, "cr.hf.co/a/b:v1", FAKE_HELPER_RESULT=result)
+        assert (done.returncode, done.stdout) == (0, f"{DIGEST}\n"), done.stderr
+        assert done.stderr == f"removed tag cr.hf.co/a/b:v1; the image stays as cr.hf.co/a/b@{DIGEST}\n"
+        assert op(helper) == ["remove", "cr.hf.co/a/b:v1"]
 
 
-def test_untag(hfi):
-    done, (helper,) = hfi("untag", "cr.hf.co/a/b:v1")
+def test_remove_a_tag_and_its_image(hfi):
+    result = removed({"image": "cr.hf.co/a/b:v1", "digest": DIGEST, "kept": None})
+    done, (helper,) = hfi("remove", "cr.hf.co/a/b:v1", "--image", FAKE_HELPER_RESULT=result)
     assert (done.returncode, done.stdout) == (0, f"{DIGEST}\n"), done.stderr
-    assert done.stderr == f"untagged cr.hf.co/a/b:v1; the image stays as cr.hf.co/a/b@{DIGEST}\n"
-    assert op(helper) == ["untag", "cr.hf.co/a/b:v1"]
+    assert done.stderr == f"removed tag cr.hf.co/a/b:v1 and its image cr.hf.co/a/b@{DIGEST}\n"
+    assert op(helper) == ["remove", "cr.hf.co/a/b:v1", "--image"]
 
 
-def test_untag_takes_a_tag(hfi):
-    for image in ("cr.hf.co/a/b", f"cr.hf.co/a/b:v1@{DIGEST}"):
-        done, calls = hfi("untag", image)
-        assert done.returncode == 1 and "expected <registry>/<namespace>/<name>:<tag>" in done.stderr
-        assert calls == []
+def test_remove_a_tag_keeps_an_image_still_referenced(hfi):
+    kept = f"cannot remove cr.hf.co/a/b@{DIGEST}: still referenced by\n  tag v2"
+    result = removed({"image": "cr.hf.co/a/b:v1", "digest": DIGEST, "kept": kept})
+    done, _ = hfi("remove", "cr.hf.co/a/b:v1", "--image", FAKE_HELPER_RESULT=result)
+    assert (done.returncode, done.stdout) == (0, f"{DIGEST}\n"), done.stderr
+    assert done.stderr == f"removed tag cr.hf.co/a/b:v1; the image stays as cr.hf.co/a/b@{DIGEST}\nwarning: {kept}\n"
+
+
+def test_remove_several_in_one_run_past_failures(hfi):
+    images = ["cr.hf.co/a/b:v1", "cr.hf.co/a/b:v2", f"ghcr.io/c/d@{BUILT}"]
+    result = removed(
+        {"image": images[0], "error": "cr.hf.co/a/b:v1 not found"},
+        {"image": images[1], "digest": DIGEST, "kept": None},
+        {"image": images[2], "digest": BUILT, "kept": None},
+    )
+    done, (helper,) = hfi("rm", *images, FAKE_HELPER_RESULT=result)
+    assert (done.returncode, done.stdout) == (1, f"{DIGEST}\n{BUILT}\n")
+    assert done.stderr == (
+        "error: cr.hf.co/a/b:v1 not found\n"
+        f"removed tag cr.hf.co/a/b:v2; the image stays as cr.hf.co/a/b@{DIGEST}\n"
+        f"removed ghcr.io/c/d@{BUILT}\n"
+    )
+    assert op(helper) == ["remove", *images]
+
+
+def test_remove_takes_tags_or_digests(hfi):
+    for args, refusal in [
+        (["cr.hf.co/a/b:v1", "cr.hf.co/a/b"], "remove takes <registry>/<namespace>/<name>:<tag> or @<digest>"),
+        ([f"cr.hf.co/a/b:v1@{DIGEST}"], "remove takes a tag or a digest, not both"),
+        (["cr.hf.co/a/b:v1", f"cr.hf.co/a/b@{DIGEST}", "--image"], "--image goes with tags; a digest is the image"),
+    ]:
+        done, calls = hfi("remove", *args)
+        assert done.returncode == 1 and refusal in done.stderr and not calls, args
+    done, calls = hfi("remove")
+    assert done.returncode == 2 and "Missing argument 'IMAGE...'" in done.stderr and not calls
 
 
 def test_build(hfi):
@@ -331,6 +372,13 @@ def hub():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append({"path": self.path, "auth": self.headers["Authorization"], "body": body})
+            self.answer()
+
+        def do_DELETE(self):
+            requests.append({"method": "DELETE", "path": self.path, "auth": self.headers["Authorization"]})
+            self.answer()
+
+        def answer(self):
             status, answer = server.answer
             data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
             self.send_response(status)
@@ -409,3 +457,67 @@ def test_create_names_the_page_without_a_json_answer(hfi, hub):
     hub.answer = (200, b"created")
     done, _ = hfi("create", "a/b", HF_ENDPOINT=hub.url)
     assert (done.returncode, done.stdout) == (0, f"{hub.url}/containers/a/b\n"), done.stderr
+
+
+def test_delete(hfi, hub):
+    for repo in ("a/b", "CR.HF.CO/a/b"):
+        done, calls = hfi("delete", repo, "--yes", HF_ENDPOINT=hub.url)
+        assert (done.returncode, done.stdout, done.stderr) == (0, "", "deleted a/b\n")
+        assert hub.requests.pop() == {"method": "DELETE", "path": "/api/containers/a/b", "auth": "Bearer hf_test"}
+        assert not calls
+
+
+def test_delete_asks_first(hfi, hub):
+    prompt = "You are about to permanently delete container repository 'a/b' and all its images. Proceed?"
+    done, _ = hfi("delete", "a/b", HF_ENDPOINT=hub.url)
+    assert done.returncode == 1 and f"{prompt} Pass --yes to delete without a terminal." in done.stderr
+    assert not hub.requests
+
+
+def test_delete_asks_in_a_terminal(hfi, hub):
+    import pty
+
+    prompt = "You are about to permanently delete container repository 'a/b' and all its images. Proceed? [y/N]: "
+    for answer, deleted in ((b"n\n", False), (b"y\n", True)):
+        parent, child = pty.openpty()
+        os.write(parent, answer)
+        done, _ = hfi("delete", "a/b", HF_ENDPOINT=hub.url, stdin=child)
+        os.close(parent)
+        os.close(child)
+        assert done.stdout == prompt
+        assert (done.returncode, len(hub.requests)) == ((0, 1) if deleted else (1, 0)), done.stderr
+        assert done.stderr == ("deleted a/b\n" if deleted else "Aborted!\n")
+
+
+def test_delete_when_it_is_missing(hfi, hub):
+    hub.answer = (404, {"error": "Repository not found"})
+    done, _ = hfi("delete", "a/b", "-y", HF_ENDPOINT=hub.url)
+    assert (done.returncode, done.stderr) == (1, "Error: a/b does not exist (--missing-ok to accept it)\n")
+    done, _ = hfi("delete", "a/b", "-y", "--missing-ok", HF_ENDPOINT=hub.url)
+    assert (done.returncode, done.stderr) == (0, "a/b does not exist\n")
+
+
+def test_delete_says_why_the_hub_refused(hfi, hub):
+    hub.answer = (403, {"error": "You don't have the rights to delete this repository"})
+    done, _ = hfi("delete", "a/b", "-y", "--missing-ok", HF_ENDPOINT=hub.url)
+    assert done.returncode == 1 and "could not delete a/b" in done.stderr and "don't have the rights" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("bad", "refusal"),
+    [
+        ("b", "expected <namespace>/<name>"),
+        ("ghcr.io/a/b", "expected <namespace>/<name>"),
+        ("a/b:v1", "to remove a tag or an image: hf containers remove cr.hf.co/a/b:v1"),
+        (f"cr.hf.co/a/b@{DIGEST}", f"to remove a tag or an image: hf containers remove cr.hf.co/a/b@{DIGEST}"),
+    ],
+)
+def test_delete_takes_a_repository(hfi, hub, bad, refusal):
+    done, _ = hfi("delete", bad, "--yes", HF_ENDPOINT=hub.url)
+    assert done.returncode == 1 and refusal in done.stderr and not hub.requests
+
+
+def test_delete_needs_a_token(hfi, hub, tmp_path):
+    done, _ = hfi("delete", "a/b", "-y", HF_ENDPOINT=hub.url, HF_TOKEN="", HF_HOME=str(tmp_path / "hf"))
+    assert done.returncode == 1 and "no Hugging Face token: hf auth login, HF_TOKEN or --token" in done.stderr
+    assert not hub.requests

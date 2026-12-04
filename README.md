@@ -11,8 +11,10 @@ $ hf containers push cr.hf.co/acme/app:v2              # an image already in you
 $ hf containers copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
 $ hf containers pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
 $ hf containers run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
-$ hf containers untag cr.hf.co/acme/app:v2             # the tag; the image stays, by digest
-$ hf containers delete cr.hf.co/acme/app@sha256:…      # an image no tag points to
+$ hf containers remove cr.hf.co/acme/app:v2            # the tag (rm for short); the image stays, by digest
+$ hf containers remove cr.hf.co/acme/app:v2 --image    # the tag, and its image unless still referenced
+$ hf containers remove cr.hf.co/acme/app@sha256:…      # an image no tag points to
+$ hf containers delete acme/app                        # the repository, with all its images
 ```
 
 Images stay plain OCI: anything pushed with `hf containers` pulls with `docker pull`, and

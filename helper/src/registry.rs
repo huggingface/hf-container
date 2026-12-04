@@ -50,6 +50,8 @@ pub struct Manifest {
 /// A delete the registry refused (4xx), with what still references the manifest when it says.
 #[derive(Debug)]
 pub struct Refused {
+    /// The OCI error code, e.g. `DENIED` or `MANIFEST_UNKNOWN`.
+    pub code: String,
     pub message: String,
     pub references: Option<References>,
 }
@@ -59,12 +61,13 @@ impl Refused {
     fn parse(body: &str) -> Option<Self> {
         let v: serde_json::Value = serde_json::from_str(body).ok()?;
         let e = v["errors"].get(0)?;
+        let code = printable(e["code"].as_str().unwrap_or_default());
         let message = printable(e["message"].as_str().unwrap_or_default().trim());
         let references = serde_json::from_value::<References>(e["detail"].clone())
             .ok()
             .filter(|r| !r.tags.is_empty() || !r.indexes.is_empty())
             .map(References::printable);
-        Some(Self { message, references })
+        Some(Self { code, message, references })
     }
 }
 
@@ -637,6 +640,7 @@ mod tests {
         let body = r#"{"errors":[{"code":"DENIED","message":"manifest sha256:a is tagged arm64 and listed by index sha256:i (tagged multi): delete them first","detail":{"tags":["arm64"],"indexes":[{"digest":"sha256:i","tags":["multi"]}]}}]}"#;
         let err = deleting(StatusCode::CONFLICT, body).await;
         let refused = err.downcast_ref::<Refused>().expect("a refusal");
+        assert_eq!(refused.code, "DENIED");
         assert!(refused.message.starts_with("manifest sha256:a is tagged arm64"), "{}", refused.message);
         let refs = refused.references.as_ref().expect("references");
         assert_eq!(refs.tags, ["arm64"]);
@@ -649,6 +653,7 @@ mod tests {
         let body = r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown","detail":{"Tag":"v1"}}]}"#;
         let err = deleting(StatusCode::NOT_FOUND, body).await;
         let refused = err.downcast_ref::<Refused>().expect("a refusal");
+        assert_eq!(refused.code, "MANIFEST_UNKNOWN");
         assert_eq!((refused.message.as_str(), refused.references.is_none()), ("manifest unknown", true));
         let err = deleting(StatusCode::METHOD_NOT_ALLOWED, "405 method not allowed").await;
         assert_eq!(err.to_string(), "delete: 405 Method Not Allowed: 405 method not allowed");

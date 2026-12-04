@@ -3,11 +3,15 @@
 //! are local. The HF token is the first line of stdin; for `copy`, the second is the source registry's
 //! Docker login (JSON, `{}` for none). The next line, or EOF, stops it. Results are JSON lines on stdout.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use clap::Subcommand;
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 
 use crate::auth::Login;
@@ -57,10 +61,22 @@ pub enum Op {
     },
     /// Serves the build endpoint on loopback; prints its `Endpoint`, then its `Summary` once stopped.
     Serve { image: String },
-    /// Deletes an image by digest; the registry refuses while a tag or an index references it.
-    Delete { image: String },
-    /// Deletes a tag; prints the digest it pointed to.
-    Untag { image: String },
+    /// Removes tags, or images by digest (refused while a tag or an index references them), in
+    /// order; prints `{"removed": [...]}`, each image's digest or error. `--image` after a tag also
+    /// removes its image, unless still referenced.
+    Remove {
+        #[arg(required = true)]
+        images: Vec<String>,
+        #[arg(long = "image")]
+        with_image: bool,
+    },
+}
+
+/// One removed reference: its image's digest, and why it stays when `--image` could not remove it.
+#[derive(Debug, PartialEq, Eq)]
+struct Removed {
+    digest: String,
+    kept: Option<String>,
 }
 
 impl Op {
@@ -115,24 +131,69 @@ impl Op {
                 serving.abort();
                 println!("{}", serde_json::to_string(&gw.summary().await)?);
             }
-            Op::Delete { image } => {
-                let image = ImageRef::parse(&image)?;
-                let digest = image.digest.clone().context("delete takes <registry>/<namespace>/<name>@<digest>")?;
-                let deleted = Registry::new(&image, token, true)?.delete(&digest).await;
-                deleted.map_err(|e| Self::refused(e, "delete", &image))?;
-                Self::print_digest(&digest);
-            }
-            Op::Untag { image } => {
-                let image = ImageRef::parse(&image)?;
-                let tag = image.tag.clone().filter(|_| image.digest.is_none());
-                let tag = tag.context("untag takes <registry>/<namespace>/<name>:<tag>")?;
-                let registry = Registry::new(&image, token, true)?;
-                let manifest = registry.manifest(&tag).await?.with_context(|| format!("{image} not found"))?;
-                registry.delete(&tag).await.map_err(|e| Self::refused(e, "untag", &image))?;
-                Self::print_digest(&manifest.digest);
+            Op::Remove { images, with_image } => {
+                let images =
+                    images.iter().map(|i| Self::removable(i, with_image)).collect::<anyhow::Result<Vec<_>>>()?;
+                println!("{}", json!({ "removed": Self::remove_all(&images, token, with_image).await }));
             }
         }
         Ok(())
+    }
+
+    /// Removes each of `images` in order, past failures: its digest and `kept`, or its error.
+    async fn remove_all(images: &[ImageRef], token: Option<String>, with_image: bool) -> Vec<serde_json::Value> {
+        let mut registries = HashMap::new();
+        let mut removed = Vec::new();
+        for image in images {
+            let registry = match registries.entry(format!("{}/{}", image.registry, image.repo)) {
+                Entry::Occupied(e) => Ok(Arc::clone(e.get())),
+                Entry::Vacant(e) => Registry::new(image, token.clone(), true).map(|r| Arc::clone(e.insert(r))),
+            };
+            let result = match registry {
+                Ok(registry) => Self::remove(&registry, image, with_image).await,
+                Err(e) => Err(e),
+            };
+            removed.push(match result {
+                Ok(Removed { digest, kept }) => json!({ "image": image.to_string(), "digest": digest, "kept": kept }),
+                Err(e) => json!({ "image": image.to_string(), "error": format!("{e:#}") }),
+            });
+        }
+        removed
+    }
+
+    /// `image` as `remove` takes it: a tag, or a digest without `--image`.
+    fn removable(image: &str, with_image: bool) -> anyhow::Result<ImageRef> {
+        let image = ImageRef::parse(image)?;
+        match (&image.tag, &image.digest) {
+            (Some(_), Some(_)) => bail!("{image}: remove takes a tag or a digest, not both"),
+            (None, None) => bail!("{image}: remove takes <registry>/<namespace>/<name>:<tag> or @<digest>"),
+            (None, Some(_)) if with_image => bail!("{image}: --image goes with tags; a digest is the image"),
+            _ => Ok(image),
+        }
+    }
+
+    /// Removes a `removable` image's tag or digest; with `with_image`, then the image its tag pointed to.
+    async fn remove(registry: &Registry, image: &ImageRef, with_image: bool) -> anyhow::Result<Removed> {
+        let Some(tag) = &image.tag else {
+            let digest = image.digest.clone().context("no tag or digest")?;
+            registry.delete(&digest).await.map_err(|e| Self::refused(e, image, false))?;
+            return Ok(Removed { digest, kept: None });
+        };
+        let digest = registry.manifest(tag).await?.with_context(|| format!("{image} not found"))?.digest;
+        registry.delete(tag).await.map_err(|e| Self::refused(e, image, false))?;
+        if !with_image {
+            return Ok(Removed { digest, kept: None });
+        }
+        let by_digest = ImageRef { tag: None, digest: Some(digest.clone()), ..image.clone() };
+        let kept = match registry.delete(&digest).await {
+            Ok(()) => None,
+            Err(e) => match e.downcast_ref::<Refused>() {
+                Some(r) if r.references.is_some() => Some(Self::refused(e, &by_digest, true).to_string()),
+                Some(r) if r.code == "MANIFEST_UNKNOWN" => None,
+                _ => return Err(e.context(format!("removed tag {image}, but could not remove its image"))),
+            },
+        };
+        Ok(Removed { digest, kept })
     }
 
     /// Where `copy` pushes: `image`, with the source's tag when it has none (`latest` when the
@@ -156,24 +217,29 @@ impl Op {
         Ok(())
     }
 
-    /// A refused delete of `image`, explained: what still references it and how to remove that.
-    fn refused(e: anyhow::Error, verb: &str, image: &ImageRef) -> anyhow::Error {
+    /// A refused removal of `image`, explained: what still references it and how to remove that,
+    /// tags with `--image` when `with_image`.
+    fn refused(e: anyhow::Error, image: &ImageRef, with_image: bool) -> anyhow::Error {
         let Some(refused) = e.downcast_ref::<Refused>() else { return e };
         let Some(refs) = &refused.references else {
-            return anyhow!("cannot {verb} {image}: {}", refused.message);
+            return anyhow!("cannot remove {image}: {}", refused.message);
         };
         let name = format!("{}/{}", image.registry, image.repo);
-        let mut lines = vec![format!("cannot {verb} {image}: still referenced by")];
+        let flag = if with_image { " --image" } else { "" };
+        let mut lines = vec![format!("cannot remove {image}: still referenced by")];
         lines.extend(refs.tags.iter().map(|t| format!("  tag {t}")));
         lines.extend(refs.indexes.iter().map(|i| match i.tags.is_empty() {
             true => format!("  index {}", i.digest),
             false => format!("  index {} (tagged {})", i.digest, i.tags.join(", ")),
         }));
         lines.push("remove them first:".into());
-        lines.extend(refs.tags.iter().map(|t| format!("  hf containers untag {name}:{t}")));
+        lines.extend(refs.tags.iter().map(|t| format!("  hf containers remove {name}:{t}{flag}")));
         for i in &refs.indexes {
-            lines.extend(i.tags.iter().map(|t| format!("  hf containers untag {name}:{t}")));
-            lines.push(format!("  hf containers delete {name}@{}", i.digest));
+            lines.extend(i.tags.iter().map(|t| format!("  hf containers remove {name}:{t}{flag}")));
+            // With --image, removing the index's last tag removes the index.
+            if !with_image || i.tags.is_empty() {
+                lines.push(format!("  hf containers remove {name}@{}", i.digest));
+            }
         }
         anyhow!(lines.join("\n"))
     }
@@ -251,32 +317,171 @@ mod tests {
     }
 
     #[test]
-    fn refused_deletes_list_the_references_and_the_commands_that_remove_them() {
-        let (m, i) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)));
+    fn refused_removals_list_the_references_and_the_commands_that_remove_them() {
+        let (m, i, j) = (format!("sha256:{}", "a".repeat(64)), format!("sha256:{}", "b".repeat(64)), "sha256:c");
         let image = ImageRef::parse(&format!("cr.hf.co/acme/app@{m}")).unwrap();
-        let refs = References {
-            tags: vec!["arm64".into()],
-            indexes: vec![IndexRef { digest: i.clone(), tags: vec!["multi".into()] }],
+        let refused = || Refused {
+            code: "DENIED".into(),
+            message: "manifest … is tagged arm64".into(),
+            references: Some(References {
+                tags: vec!["arm64".into()],
+                indexes: vec![
+                    IndexRef { digest: i.clone(), tags: vec!["multi".into()] },
+                    IndexRef { digest: j.into(), tags: vec![] },
+                ],
+            }),
         };
-        let refused = Refused { message: "manifest … is tagged arm64".into(), references: Some(refs) };
-        let err = Op::refused(refused.into(), "delete", &image);
+        let head = [
+            format!("cannot remove cr.hf.co/acme/app@{m}: still referenced by"),
+            "  tag arm64".into(),
+            format!("  index {i} (tagged multi)"),
+            format!("  index {j}"),
+            "remove them first:".into(),
+        ];
         assert_eq!(
-            err.to_string(),
+            Op::refused(refused().into(), &image, false).to_string(),
             [
-                format!("cannot delete cr.hf.co/acme/app@{m}: still referenced by"),
-                "  tag arm64".into(),
-                format!("  index {i} (tagged multi)"),
-                "remove them first:".into(),
-                "  hf containers untag cr.hf.co/acme/app:arm64".into(),
-                "  hf containers untag cr.hf.co/acme/app:multi".into(),
-                format!("  hf containers delete cr.hf.co/acme/app@{i}"),
+                &head[..],
+                &[
+                    "  hf containers remove cr.hf.co/acme/app:arm64".into(),
+                    "  hf containers remove cr.hf.co/acme/app:multi".into(),
+                    format!("  hf containers remove cr.hf.co/acme/app@{i}"),
+                    format!("  hf containers remove cr.hf.co/acme/app@{j}"),
+                ],
             ]
+            .concat()
+            .join("\n")
+        );
+        // After `--image`: tags with `--image`, which removes a tagged index with its last tag.
+        assert_eq!(
+            Op::refused(refused().into(), &image, true).to_string(),
+            [
+                &head[..],
+                &[
+                    "  hf containers remove cr.hf.co/acme/app:arm64 --image".into(),
+                    "  hf containers remove cr.hf.co/acme/app:multi --image".into(),
+                    format!("  hf containers remove cr.hf.co/acme/app@{j}"),
+                ],
+            ]
+            .concat()
             .join("\n")
         );
 
-        let refused = Refused { message: format!("manifest {m} does not exist"), references: None };
-        let err = Op::refused(refused.into(), "delete", &image);
-        assert_eq!(err.to_string(), format!("cannot delete cr.hf.co/acme/app@{m}: manifest {m} does not exist"));
-        assert_eq!(Op::refused(anyhow!("timeout"), "delete", &image).to_string(), "timeout");
+        let message = format!("manifest {m} does not exist");
+        let refused = Refused { code: "MANIFEST_UNKNOWN".into(), message, references: None };
+        let err = Op::refused(refused.into(), &image, false);
+        assert_eq!(err.to_string(), format!("cannot remove cr.hf.co/acme/app@{m}: manifest {m} does not exist"));
+        assert_eq!(Op::refused(anyhow!("timeout"), &image, false).to_string(), "timeout");
+    }
+
+    #[test]
+    fn remove_takes_tags_or_digests() {
+        let d = format!("sha256:{}", "a".repeat(64));
+        assert!(Op::removable("cr.hf.co/a/b:v1", true).is_ok());
+        assert!(Op::removable(&format!("cr.hf.co/a/b@{d}"), false).is_ok());
+        let refusals = [
+            (format!("cr.hf.co/a/b@{d}"), true, "--image goes with tags; a digest is the image"),
+            (format!("cr.hf.co/a/b:v1@{d}"), false, "remove takes a tag or a digest, not both"),
+            ("cr.hf.co/a/b".into(), false, "remove takes <registry>/<namespace>/<name>:<tag> or @<digest>"),
+        ];
+        for (image, with_image, refusal) in refusals {
+            let err = Op::removable(&image, with_image).unwrap_err().to_string();
+            assert!(err.ends_with(refusal), "{image}: {err}");
+        }
+    }
+
+    const MANIFEST: &str = r#"{"schemaVersion":2}"#;
+    const REFERENCED: &str =
+        r#"{"errors":[{"code":"DENIED","message":"manifest is tagged b","detail":{"tags":["b"]}}]}"#;
+
+    /// Removes `images` (`:<tag>` or `@<digest>`) from a loopback registry where tag `v1` points to
+    /// `MANIFEST` and removing a digest answers `status` with `body`; returns what `remove` prints,
+    /// the registry as `<registry>`, and the references removed.
+    async fn removing(
+        images: &[&str],
+        with_image: bool,
+        status: u16,
+        body: &'static str,
+    ) -> (serde_json::Value, Vec<String>) {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use axum::routing::get;
+        use std::sync::Mutex;
+
+        let removed = Arc::new(Mutex::new(Vec::new()));
+        let log = removed.clone();
+        let route = get(|Path((_, _, r)): Path<(String, String, String)>| async move {
+            match r.as_str() {
+                "v1" => (StatusCode::OK, MANIFEST),
+                _ => (StatusCode::NOT_FOUND, ""),
+            }
+        })
+        .delete(move |Path((_, _, r)): Path<(String, String, String)>| async move {
+            log.lock().unwrap().push(r.clone());
+            match r.starts_with("sha256:") {
+                true => (StatusCode::from_u16(status).unwrap(), body),
+                false => (StatusCode::ACCEPTED, ""),
+            }
+        });
+        let app = axum::Router::new()
+            .route("/v2/", get(|| async { StatusCode::OK }))
+            .route("/v2/{ns}/{name}/manifests/{reference}", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let images: Vec<_> = images.iter().map(|i| ImageRef::parse(&format!("{addr}/acme/app{i}")).unwrap()).collect();
+        let printed = json!(Op::remove_all(&images, None, with_image).await).to_string();
+        let printed = serde_json::from_str(&printed.replace(&addr.to_string(), "<registry>")).unwrap();
+        let removed = removed.lock().unwrap().clone();
+        (printed, removed)
+    }
+
+    #[tokio::test]
+    async fn removes_a_tag_and_with_image_its_image_unless_referenced() {
+        let d = crate::oci::sha256(MANIFEST.as_bytes());
+        let removed = |kept: serde_json::Value| json!([{"image": "<registry>/acme/app:v1", "digest": d, "kept": kept}]);
+        let (printed, calls) = removing(&[":v1"], false, 500, "").await;
+        assert_eq!((printed, calls), (removed(json!(null)), vec!["v1".to_string()]));
+
+        let (printed, calls) = removing(&[":v1"], true, 202, "").await;
+        assert_eq!((printed, calls), (removed(json!(null)), vec!["v1".to_string(), d.clone()]));
+
+        // Already gone counts as removed.
+        let gone = r#"{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}"#;
+        assert_eq!(removing(&[":v1"], true, 404, gone).await.0, removed(json!(null)));
+
+        // Still referenced: the tag is gone, the image stays, and why.
+        let (printed, calls) = removing(&[":v1"], true, 409, REFERENCED).await;
+        let kept = format!(
+            "cannot remove <registry>/acme/app@{d}: still referenced by\n  tag b\nremove them first:\n  \
+             hf containers remove <registry>/acme/app:b --image"
+        );
+        assert_eq!((printed, calls), (removed(json!(kept)), vec!["v1".to_string(), d.clone()]));
+
+        // Any other failure fails, saying the tag is removed.
+        let denied = r#"{"errors":[{"code":"DENIED","message":"requested access to the resource is denied"}]}"#;
+        for (status, body) in [(403, denied), (500, "boom")] {
+            let (printed, _) = removing(&[":v1"], true, status, body).await;
+            let err = printed[0]["error"].as_str().unwrap();
+            assert!(err.starts_with("removed tag <registry>/acme/app:v1, but could not remove its image: "), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removes_each_reference_in_order_past_failures() {
+        let d = crate::oci::sha256(MANIFEST.as_bytes());
+        let (printed, calls) = removing(&[":v2", &format!("@{d}"), ":v1"], false, 409, REFERENCED).await;
+        assert_eq!(
+            printed,
+            json!([
+                {"image": "<registry>/acme/app:v2", "error": "<registry>/acme/app:v2 not found"},
+                {"image": format!("<registry>/acme/app@{d}"), "error": format!(
+                    "cannot remove <registry>/acme/app@{d}: still referenced by\n  tag b\nremove them first:\n  \
+                     hf containers remove <registry>/acme/app:b"
+                )},
+                {"image": "<registry>/acme/app:v1", "digest": d, "kept": null},
+            ])
+        );
+        assert_eq!(calls, [d.as_str(), "v1"]);
     }
 }
