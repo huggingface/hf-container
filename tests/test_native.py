@@ -23,7 +23,7 @@ def layer(name: str, data: bytes) -> bytes:
         info = tarfile.TarInfo(name)
         info.size, info.mode = len(data), 0o755
         tar.addfile(info, io.BytesIO(data))
-    return gzip.compress(buf.getvalue())
+    return gzip.compress(buf.getvalue(), mtime=0)
 
 
 class FakeRegistry(Registry):
