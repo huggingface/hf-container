@@ -252,6 +252,17 @@ def run(token: str | None, args: tuple[str, ...]) -> None:
 
 
 @cli.command()
+@click.argument("source")
+@click.argument("target")
+def tag(source: str, target: str) -> None:
+    """Name the local image SOURCE as TARGET, like `docker tag`, to push it with `hf containers push TARGET`."""
+    ref = ImageRef.parse(target)
+    if ref.digest:
+        raise click.ClickException(f"{target}: a tag, not a digest")
+    docker.output(["image", "tag", source, ref.tagged()], "docker image tag")
+
+
+@cli.command()
 @click.argument("image")
 @click.pass_obj
 def delete(token: str | None, image: str) -> None:

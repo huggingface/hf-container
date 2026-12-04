@@ -40,6 +40,9 @@ elif args[:1] == ["run"] and "helper:test" in args:
         print(json.dumps(summary))
     else:
         print(json.dumps({{"digest": "{DIGEST}"}}))
+elif args[:2] == ["image", "tag"] and os.environ.get("FAKE_DOCKER_ERROR"):
+    print(os.environ["FAKE_DOCKER_ERROR"], file=sys.stderr)
+    sys.exit(1)
 elif args[:2] == ["buildx", "build"]:
     d = os.environ["DOCKER_CONFIG"]
     path = os.path.join(d, "config.json")
@@ -199,6 +202,31 @@ def test_run_needs_an_image(hfi):
     done, calls = hfi("run", "--rm", "busybox")
     assert done.returncode == 1 and "no <registry>/<namespace>/<name> image" in done.stderr
     assert calls == []
+
+
+def test_tag(hfi):
+    done, (tag,) = hfi("tag", "app", "cr.hf.co/a/b:v1")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    assert tag["args"] == ["image", "tag", "app", "cr.hf.co/a/b:v1"]
+    _, (tag,) = hfi("tag", "sha256:" + "c" * 12, "CR.HF.CO/a/b")
+    assert tag["args"] == ["image", "tag", "sha256:" + "c" * 12, "cr.hf.co/a/b:latest"]
+
+
+def test_tag_refuses_what_push_cannot_push(hfi):
+    for target, refusal in [
+        ("b:v1", "expected <registry>/<namespace>/<name>"),
+        ("acme/b:v1", "has no registry host"),
+        ("cr.hf.co/b:v1", "the repository must be <namespace>/<name>"),
+        (f"cr.hf.co/a/b@{DIGEST}", "a tag, not a digest"),
+    ]:
+        done, calls = hfi("tag", "app", target)
+        assert done.returncode == 1 and refusal in done.stderr and not calls, target
+
+
+def test_tag_says_what_docker_says(hfi):
+    error = "Error response from daemon: No such image: app:latest"
+    done, _ = hfi("tag", "app", "cr.hf.co/a/b:v1", FAKE_DOCKER_ERROR=error)
+    assert (done.returncode, done.stderr) == (1, f"Error: docker image tag failed: {error}\n")
 
 
 def test_delete(hfi):

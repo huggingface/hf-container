@@ -6,6 +6,7 @@ an [`hf` CLI extension](https://huggingface.co/docs/huggingface_hub/guides/cli-e
 ```console
 $ hf containers create acme/app [--private]           # the repository, once, before the first push
 $ hf containers build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
+$ hf containers tag app cr.hf.co/acme/app:v2           # name a local image, like docker tag
 $ hf containers push cr.hf.co/acme/app:v2              # an image already in your Docker store
 $ hf containers copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
 $ hf containers pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
